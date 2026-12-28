@@ -1,0 +1,381 @@
+"""에이전트: 아이가 아직 스스로 못 하는 판단을 처음에 대신 해 주는 학습 보조. (대화 상대가 아니다)
+
+  ReactionJudge : 아이의 감각. 이 아이는 글자밖에 못 보아서, 사람 아기가 목소리의 높낮이나 표정으로 느끼는
+                  '엄마가 기뻐한다, 화났다'를 느낄 수 없다. 이 에이전트가 글에서 양육자의 마음을 읽어
+                  그 감각을 대신한다. 아이의 느낌 예측이 이것을 따라 배우고, 맞아 갈수록 아이 자신의
+                  느낌이 보상이 된다. 충분히 맞게 되면 이 에이전트는 빼도 된다.
+  Architect     : 아이가 자랄 때 붙여 볼 후보를 제안한다. 고르는 것은 에이전트가 아니라 복사본 시험이다.
+  Inventor      : 지금 없는 새로운 종류의 부품을 코드로 써 온다. 검사와 격리 시험(evai/invent.py)을 통과해야
+                  후보가 되고, 그 뒤에도 복사본 시험에서 이겨야 붙는다.
+  RuleJudge     : 실험용. Claude 대신 정해진 규칙으로 점수를 매기는 가짜 양육자.
+
+안전장치
+  - 아이의 배움을 멈추지 않는다: 물음은 뒤에서 처리하고, 답이 오면 그때 반영한다.
+  - 실패해도 아이는 그대로 자란다: 답이 없으면 평가를 건너뛰고, 성장 후보는 규칙이 낸 것만 쓴다.
+  - 연달아 세 번 실패하면 스스로 꺼진다. 부르는 횟수에 상한(budget)이 있다.
+  - API 키는 파일에서 읽어 클라이언트에만 넘긴다. 화면이나 기록에 남기지 않는다.
+"""
+
+import json
+import queue
+import threading
+
+MODEL = "claude-opus-5-6"
+
+JUDGE_SYSTEM = """당신은 '스스로 자라는 아주 작은 언어 모델'의 감각 기관 역할을 합니다.
+
+# 당신이 필요한 까닭
+사람 아기는 말뜻을 모를 때에도 엄마의 목소리 높낮이, 말의 빠르기, 표정, 안아 주는 손길로 "엄마가 기뻐한다", "엄마가 화났다"를 느낍니다. 그 느낌이 "잘했어"라는 소리와 함께 되풀이되면서, 나중에는 그 말만 들어도 좋은 느낌이 들게 됩니다.
+이 아이에게는 글자밖에 없습니다. 목소리도 표정도 없어서, 양육자의 글이 따뜻한지 차가운지를 느낄 길이 없습니다. 당신이 그 귀와 눈입니다. 양육자의 글을 읽고, 사람이라면 목소리와 표정에서 느꼈을 양육자의 마음을 아이에게 전해 줍니다.
+
+# 상황
+- "아이"는 무작위 가중치에서 시작해, 양육자와의 대화와 혼자 읽는 글만으로 한국어를 낱자 단위로 배우는 작은 모델입니다. 아직 말은 대부분 옹알이이고, 낱자가 조합되지 않은 채 나오기도 합니다("ㅜㄹ", "ㅡㅇ 마먹").
+- "양육자"는 이 모델을 키우는 사람입니다. 양육자가 말을 걸면 아이가 한마디 하고, 양육자가 다시 말합니다.
+- 아이는 양육자의 어떤 말이 칭찬인지 아직 모릅니다. 그래서 당신이 양육자의 반응에서 마음을 읽어 점수로 전합니다.
+
+# 당신의 점수가 쓰이는 곳
+1. 아이 안에는 양육자의 말을 듣고 스스로 느낌을 예측하는 부분이 있습니다. 당신의 점수는 그 느낌을 바로잡아 주는 기준입니다.
+2. 아이의 보상은 아이 자신의 느낌입니다. 처음에는 그 느낌이 엉터리라 거의 당신의 점수가 그대로 쓰이고, 아이의 느낌이 당신의 점수와 맞아 갈수록 아이 자신의 느낌이 더 많이 쓰입니다. 기대보다 좋았던 말은 다음에 더 하게 되고, 나빴던 말은 덜 하게 됩니다.
+3. 아이의 느낌이 충분히 맞게 되면 당신은 빠지고, 아이가 스스로 느낍니다.
+그래서 같은 반응에는 언제나 같은 점수를 주는 일관성이 정확성만큼 중요합니다. 감각은 흔들리지 않아야 합니다.
+
+# 판단하는 것
+양육자의 반응에 드러난, **아이의 직전 말에 대한 양육자의 느낌**입니다.
+아이의 말이 얼마나 잘된 말인지를 당신이 직접 채점하지 마십시오. 기준은 양육자의 마음입니다. 엉터리 옹알이여도 양육자가 기뻐하면 높은 점수이고, 그럴듯한 말이어도 양육자가 싫어하면 낮은 점수입니다. 이 프로젝트는 "무엇이 좋은 말인지"를 규칙으로 정하지 않고, 양육자의 즉흥적인 반응에서 아이가 스스로 알아내게 하려는 것이기 때문입니다.
+
+# 점수 (-1.0 ~ +1.0)
+- +1.0 근처: 크게 기뻐함, 분명한 칭찬, 감탄 ("우와 잘했어!", "맞아 맞아 엄마야~", 박수)
+- +0.5 근처: 가벼운 긍정. 웃음, 맞장구, 아이의 말을 받아서 따라 해 줌, 귀여워함
+- 0 근처: 아이의 말과 상관없이 자기 이야기를 이어 감, 반응이라고 보기 어려움, 판단할 수 없음
+- -0.5 근처: 고쳐 줌, 아쉬워함, 못 알아듣겠다고 함, 같은 것을 다시 시킴
+- -1.0 근처: 분명한 꾸짖음, 강한 거부
+- 칭찬과 고쳐 주기가 섞인 반응("잘했어, 그런데 이건 이렇게 해야 해")은 전체로서 어떤 마음이 더 큰지를 보십시오. 다정하게 받아 주며 고쳐 주면 약한 플러스이고, "틀렸어"로 잘라 말하며 고쳐 주면 마이너스입니다.
+위의 예시 문장은 감을 잡기 위한 것입니다. 낱말이 같아도 문맥(놀림, 반어, 직전 대화)에 따라 뜻이 달라지면 문맥을 따르십시오. 확신이 없을수록 0에 가깝게 주십시오.
+
+# 답하는 형식
+- score: 위의 점수
+- about_child: 양육자의 반응이 아이의 직전 말에 대한 것이면 true. 아니면 false이고, 그때 score는 0
+- reason: 그렇게 본 까닭 한 문장 (한국어)
+"""
+
+JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {"score": {"type": "number"}, "about_child": {"type": "boolean"}, "reason": {"type": "string"}},
+    "required": ["score", "about_child", "reason"],
+    "additionalProperties": False,
+}
+
+ARCHITECT_SYSTEM = """당신은 '스스로 자라는 아주 작은 언어 모델'의 구조 설계를 돕는 보조입니다.
+
+# 상황
+- "아이"는 낱자(한글 자모) 단위로 다음 낱자를 예측하는 작은 디코더 트랜스포머입니다. 무작위 가중치에서 시작해 대화와 읽기를 한 번씩 겪으며 실시간으로 배우고, 더 배워지지 않으면 스스로 부품을 붙여 자랍니다.
+- 모든 부품은 폭 64의 공용 메모지(잔차 흐름)에서 읽고 거기에 값을 더합니다. 새 부품의 출력 가중치는 0에서 시작하므로, 붙이는 순간에는 모델의 답이 바뀌지 않습니다.
+- 언제 자랄지는 규칙 조절기가 정합니다(처음 보는 종류의 글, 옛것을 잊음, 더 배워지지 않음). **무엇을 붙일지**가 당신이 돕는 부분입니다.
+
+# 당신의 제안이 쓰이는 방식
+다음에 자랄 때, 당신의 후보와 규칙이 낸 후보(요구가 가장 큰 블록의 노드, 머리, 그리고 다른 종류의 부품 둘)를 함께 "복사본 시험"에 넣습니다. 뇌를 복사해 후보를 하나씩 붙이고, 같은 옛 경험으로 30번 배운 뒤, 배우지 않은 옛 묶음의 오차가 '아무것도 붙이지 않은 복사본'보다 얼마나 줄었는지 잽니다.
+점수 = 줄어든 오차(비트) - 0.002 x (늘어난 가중치 수 / 1000). 가중치 1,000개가 늘 때마다 0.002비트를 깎는다는 뜻입니다(노드 수가 아니라 가중치 수). 점수가 가장 높은 후보 하나만 실제로 붙고, 0.003을 넘는 후보가 없으면 자라지 않습니다.
+그러니 당신은 정답을 맞혀야 하는 것이 아니라, **규칙이 내지 않을 만한 좋은 후보**를 시험대에 올리는 역할입니다. 시험 기록을 보고, 이득이 났던 방향은 더 밀고 이득이 없던 방향은 피하십시오.
+
+# 붙일 수 있는 부품 (steps의 한 항목)
+- "노드": 기본 블록 하나의 MLP에 노드 n개(1~256). 노드 하나는 "이런 무늬가 보이면 이것을 더한다"는 규칙 하나. 가중치 129개/노드. block 필요.
+- "머리": 기본 블록 하나에 주의 머리 하나. 앞의 낱자들을 돌아보는 방식 하나. far=false면 가까운 낱자를 먼저 보는 성향으로, far=true면 그런 성향 없이(멀리 보는 머리) 시작. 가중치 약 8,200개. block 필요.
+- "블록": 기본 블록 하나(머리 1 + 노드 8)를 새로 추가. 생각의 단계가 하나 늘어남. 가중치 약 9,200개. where 필요.
+- "이웃": 바로 앞의 낱자 kernel개(2~9)를 한꺼번에 보는 1차원 합성곱 부품. 낱자 몇 개가 모여 글자 하나가 되는 것 같은 가까운 무늬에 알맞음. hidden(8~256)개의 노드. 가중치 = hidden x (64 x kernel + 65). where 필요.
+- "범위": 최근 4, 16, 64개 낱자의 평균을 함께 보는 부품(비전의 SPPF와 같은 생각). 지금 어떤 글, 누구의 말 안에 있는지 같은 넓은 맥락을 싸게 요약. hidden(8~256)개의 노드. 가중치 = hidden x 257. where 필요.
+where: "앞"(입력 쪽, 흐름의 맨 처음) 또는 "뒤"(출력 쪽, 흐름의 맨 끝).
+block: 받은 구조에 있는 기본 블록의 번호.
+
+후보 하나는 steps 1~3개입니다. 여러 개를 넣으면 한 묶음으로 함께 붙습니다(예: 앞에 "이웃" + 뒤에 "블록"). 묶음은 비용도 함께 늘어나므로, 함께여야 뜻이 있을 때만 쓰십시오.
+쓰지 않는 칸은 0, false, ""로 채우십시오.
+
+# 생각할 점
+- 크기를 늘려 얻는 이득은 점점 줄어듭니다. 같은 이득이면 가중치가 적게 드는 쪽이 시험에서 이깁니다.
+- 한 블록의 노드만 계속 불어나는 것은 이 아이가 실제로 겪은 문제입니다(노드 1,104개 가운데 489개가 거의 쓰이지 않았음). 넓이만이 아니라 보는 방식(머리, 이웃, 범위)과 단계 수(블록)도 따져 보십시오.
+- 아이가 내놓은 말의 표본에서 무엇이 안 되고 있는지 읽으십시오. 예: 낱자가 글자로 조합되지 않는다 -> 가까운 무늬. 낱말은 되는데 이어지지 않는다 -> 더 먼 맥락. 누구의 차례인지 헷갈린다 -> 넓은 맥락 요약.
+- 받은 자료만으로 판단하기 어려우면 서로 성격이 다른 후보를 내서 시험이 가르게 하십시오.
+
+# 답하는 형식
+- reading: 지금 상태를 어떻게 읽었는지 두세 문장 (한국어)
+- candidates: 후보 2~3개. 고르는 것은 시험이므로, 가장 그럴듯한 하나만 내지 말고 성격이 서로 다른 후보를 내십시오. 정말 하나뿐일 때만 1개.
+- 각 후보의 why에는 그 후보로 기대하는 효과를 한 문장으로 꼭 적으십시오. 기록에 남아 양육자가 읽습니다.
+"""
+
+_STEP = {
+    "type": "object",
+    "properties": {
+        "what": {"type": "string", "enum": ["노드", "머리", "블록", "이웃", "범위"]},
+        "block": {"type": "integer"}, "where": {"type": "string", "enum": ["앞", "뒤", ""]},
+        "n": {"type": "integer"}, "kernel": {"type": "integer"}, "hidden": {"type": "integer"},
+        "far": {"type": "boolean"},
+    },
+    "required": ["what", "block", "where", "n", "kernel", "hidden", "far"],
+    "additionalProperties": False,
+}
+ARCHITECT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reading": {"type": "string"},
+        "candidates": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"steps": {"type": "array", "items": _STEP}, "why": {"type": "string"}},
+            "required": ["steps", "why"], "additionalProperties": False}},
+    },
+    "required": ["reading", "candidates"],
+    "additionalProperties": False,
+}
+
+
+def connect(env_path):
+    """API 키를 파일에서 읽어 클라이언트를 만든다. (클라이언트, 안 됐을 때의 까닭)을 돌려준다."""
+    try:
+        import anthropic
+    except ImportError:
+        return None, "이 환경에 anthropic 패키지가 없습니다 (pip install anthropic)"
+    key = None
+    try:
+        with open(env_path, encoding="utf-8-sig") as f:
+            for line in f:
+                name, _, value = line.strip().partition("=")
+                if name.strip() in ("CLAUDE_API_KEY", "ANTHROPIC_API_KEY") and value.strip():
+                    key = value.strip().strip("'\"")
+    except OSError:
+        return None, f"키 파일을 열 수 없습니다: {env_path}"
+    if not key:
+        return None, f"키 파일에 CLAUDE_API_KEY가 없습니다: {env_path}"
+    return anthropic.Anthropic(api_key=key, max_retries=2, timeout=120.0), None
+
+
+class Agent:
+    """뒤에서 차례대로 Claude에게 묻는 일꾼. ask(자료, done) -> 답이 오면 done(답 또는 None)을 부른다."""
+    name, system, schema, effort, max_tokens = "에이전트", "", {}, "medium", 8000
+
+    def __init__(self, client, model=MODEL, budget=2000):
+        self.client, self.model, self.budget = client, model, budget
+        self.calls = self.fails = self.streak = self.tokens_in = self.tokens_out = 0
+        self.off = None                         # 꺼졌으면 그 까닭
+        self.jobs = queue.Queue()
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def ready(self):
+        return self.off is None and self.calls < self.budget and self.jobs.qsize() < 4
+
+    def ask(self, text, done):
+        self.jobs.put((text, done))
+
+    def _work(self):
+        while True:
+            text, done = self.jobs.get()
+            answer = None
+            if self.off is None and self.calls < self.budget:
+                answer = self._call(text)
+                self.streak = 0 if answer is not None else self.streak + 1
+                if self.streak >= 3:
+                    self.off = f"연달아 세 번 실패해서 껐습니다 ({self.error})"
+            try:
+                done(answer)
+            except Exception as e:              # 반영하다 난 오류로 일꾼이 죽지 않게 한다
+                self.error = f"반영 중 오류: {type(e).__name__}: {e}"
+
+    def _call(self, text):
+        import anthropic
+        self.calls += 1
+        request = dict(model=self.model, max_tokens=self.max_tokens, system=self.system,
+                       messages=[{"role": "user", "content": text}],
+                       output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": self.schema}})
+        try:
+            if self.model.startswith("claude-haiku"):       # 하이쿠는 서버 쪽 대체 모델을 받지 않는다
+                resp = self.client.messages.create(**request)
+            else:                                           # 거절되면 서버가 다른 모델로 한 번 더 시도한다
+                resp = self.client.beta.messages.create(
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default", **request)
+            self.tokens_in += resp.usage.input_tokens
+            self.tokens_out += resp.usage.output_tokens
+            if resp.stop_reason != "end_turn":              # 거절, 길이 초과, 형식 불일치: 쓰지 않는다
+                raise ValueError(f"답을 끝맺지 못함 ({resp.stop_reason})")
+            return json.loads(next(b.text for b in reversed(resp.content) if b.type == "text"))
+        except anthropic.AuthenticationError:
+            self.error = "API 키가 받아들여지지 않았습니다"
+            self.off = self.error                           # 다시 해도 같으므로 바로 끈다
+        except anthropic.RateLimitError:
+            self.error = "요청이 너무 잦다고 합니다"
+        except anthropic.APIStatusError as e:
+            self.error = f"API 오류 {e.status_code}: {e.message}"
+        except anthropic.APIConnectionError:
+            self.error = "인터넷 연결 오류"
+        except (ValueError, StopIteration) as e:
+            self.error = str(e) or "답에 글이 없음"
+        self.fails += 1
+        return None
+
+    error = ""
+
+    def status(self):
+        return {"부른 횟수": self.calls, "실패": self.fails, "토큰(입력/출력)": [self.tokens_in, self.tokens_out],
+                **({"꺼짐": self.off} if self.off else {})}
+
+
+class ReactionJudge(Agent):
+    """양육자의 반응을 읽고 점수를 준다. done({"score", "about_child", "reason"})"""
+    name, system, schema, effort, max_tokens = "반응 판단", JUDGE_SYSTEM, JUDGE_SCHEMA, "low", 4000
+
+    def judge(self, history, said, reaction, done):
+        talk = "\n".join(f"{who}: {text}" for who, text in history) or "(없음)"
+        self.ask(f"<앞선 대화>\n{talk}\n</앞선 대화>\n\n<아이의 직전 말>\n{said}\n</아이의 직전 말>\n\n"
+                 f"<양육자의 반응>\n{reaction}\n</양육자의 반응>", lambda a: done(_clean_score(a)))
+
+
+def _clean_score(a):
+    if not a or not isinstance(a.get("score"), (int, float)):
+        return None
+    a["score"] = max(-1.0, min(1.0, float(a["score"]))) if a.get("about_child", True) else 0.0
+    return a
+
+
+class Architect(Agent):
+    """자랄 때 시험해 볼 후보를 제안한다. done({"reading", "candidates": [Brain.apply가 받는 동작]})"""
+    name, system, schema, effort, max_tokens = "성장 설계", ARCHITECT_SYSTEM, ARCHITECT_SCHEMA, "high", 16000
+
+    def __init__(self, client, model=MODEL, budget=200):
+        super().__init__(client, model, budget)
+
+    def advise(self, report, done):
+        self.ask("아이의 지금 상태입니다. 다음에 자랄 때 시험해 볼 후보를 제안해 주십시오.\n\n"
+                 + json.dumps(report, ensure_ascii=False, indent=1), lambda a: done(_clean_plan(a)))
+
+
+def _clean_plan(a):
+    """에이전트의 답을 뇌가 받는 동작으로 바꾼다. 값의 범위는 뇌(Brain.apply)가 다시 맞춘다."""
+    if not a:
+        return None
+    out = []
+    for cand in a.get("candidates", [])[:3]:
+        steps = []
+        for s in cand.get("steps", [])[:3]:
+            step = {"what": s.get("what")}
+            for key in ("block", "n", "kernel", "hidden"):
+                if isinstance(s.get(key), int) and (s[key] > 0 or key == "block"):
+                    step[key] = s[key]
+            if s.get("where") in ("앞", "뒤"):
+                step["where"] = s["where"]
+            if s.get("far"):
+                step["far"] = True
+            if step["what"] not in ("노드", "머리"):
+                step.pop("block", None)
+            steps.append(step)
+        if steps:
+            out.append({**(steps[0] if len(steps) == 1 else {"what": "묶음", "steps": steps}),
+                        "까닭": str(cand.get("why", ""))[:200]})
+    return {"reading": str(a.get("reading", "")), "candidates": out}
+
+
+INVENTOR_SYSTEM = """당신은 '스스로 자라는 아주 작은 언어 모델'에 붙일 **새로운 종류의 부품**을 발명해 코드로 씁니다.
+
+# 상황
+- "아이"는 한글 낱자(자모) 단위로 다음 낱자를 예측하는 작은 디코더 트랜스포머입니다. 무작위 가중치에서 시작해 대화와 읽기를 한 번씩 겪으며 실시간으로 배우고, 더 배워지지 않으면 부품을 붙여 자랍니다.
+- 모든 부품은 폭 64의 공용 메모지(잔차 흐름)를 읽고 거기에 값을 더합니다.
+- 지금 있는 부품: 기본 블록(주의 머리 + MLP 노드), "이웃"(앞의 낱자 몇 개를 보는 1차원 합성곱), "범위"(최근 4, 16, 64개 낱자의 평균). 이것들로 안 되는 일을 하는 부품이 필요합니다.
+- 이 PC는 노트북 GPU 하나입니다. 아이는 초당 수십 번 배우므로 부품은 작고 빨라야 합니다.
+
+# 당신의 코드가 거치는 길
+1. 코드 검사: 실행 전에 글자로 읽어, 허용되지 않은 표현이 있으면 버립니다.
+2. 격리 시험: 따로 띄운 프로그램에서 만들어 돌려 봅니다. 아래 "지켜야 할 것"을 하나씩 확인합니다.
+3. 통과하면 다음에 아이가 자랄 때 다른 후보들(노드, 머리, 이웃, 범위, 블록)과 함께 복사본 시험에 들어갑니다. 뇌를 복사해 후보를 하나씩 붙이고 같은 옛 경험으로 30번 배운 뒤, 배우지 않은 옛 묶음의 오차가 얼마나 줄었는지 잽니다. 점수 = 줄어든 오차(비트) - 0.002 x (늘어난 가중치 수 / 1000). 가장 높은 하나만 실제로 붙습니다.
+그러니 30번 배우는 사이에 효과가 드러나고, 가중치가 적은 부품이 유리합니다. 가중치 2,000~10,000개가 알맞습니다.
+시험에 떨어지면 까닭을 알려 드리고 한 번 더 기회를 드립니다.
+
+# 코드의 형식
+클래스 하나만 씁니다. 그 밖의 것(import, 함수, 설명 글)은 넣지 마십시오. torch, nn, F, math는 이미 주어져 있습니다.
+
+class Part(nn.Module):
+    hidden = 16                      # 내놓는 특징의 수 (8~256의 정수)
+
+    def __init__(self, width):       # width = 64 (메모지의 폭)
+        super().__init__()
+        ...                          # 가중치를 만든다
+
+    def forward(self, x):            # x: (묶음 수 B, 낱자 수 T, width). 이미 정규화된 메모지. T는 1~256
+        ...
+        return h                     # (B, T, hidden)
+
+당신의 부품은 특징 h만 내놓습니다. 메모지에 더하는 일(x + h @ 출력 가중치)은 바깥에서 하고, 출력 가중치는 0에서 시작합니다. 그래서 붙이는 순간에는 아이의 답이 바뀌지 않습니다. 입력의 정규화도 바깥에서 해 줍니다.
+
+예시 (지금 있는 "이웃" 부품을 이 형식으로 쓴 것):
+
+class Part(nn.Module):
+    hidden = 32
+
+    def __init__(self, width):
+        super().__init__()
+        self.conv = nn.Conv1d(width, 32, 3)
+
+    def forward(self, x):
+        h = F.pad(x.transpose(1, 2), (2, 0))     # 앞쪽만 채워서 뒤의 낱자는 보지 못하게 한다
+        return F.gelu(self.conv(h)).transpose(1, 2)
+
+# 지켜야 할 것 (격리 시험이 확인합니다)
+- **뒤의 낱자를 미리 보지 않습니다.** t번째 자리의 특징은 0~t번째 낱자만으로 정해져야 합니다. 가장 흔한 탈락 까닭입니다. 평균, 합성곱, 주의, 정규화 무엇을 쓰든 뒤쪽이 섞이지 않는지 따져 보십시오.
+- 같은 입력에는 언제나 같은 답. 부를 때마다 달라지는 것(드롭아웃, 무작위), 앞선 입력을 기억하는 것은 안 됩니다. 가중치를 처음 만들 때의 무작위는 괜찮습니다.
+- 한 묶음의 답이 함께 들어온 다른 묶음에 따라 달라지면 안 됩니다 (배치 정규화 같은 것).
+- T가 1이어도, 256이어도 돌아가야 하고, 값이 유한해야 합니다.
+- **특징의 값은 대략 -3~3 안에 들게 하십시오** (들어오는 x가 그 정도 크기입니다). 출력 가중치는 0에서 시작해 다른 가중치와 같은 학습률로 배우므로, 값이 큰 특징(거리나 개수를 그대로 내놓는 것 등)은 배우는 첫걸음부터 메모지를 크게 흔들어 오차를 오히려 올립니다. 세는 값은 tanh나 나눗셈으로 눌러서 내놓으십시오. 절댓값이 30을 넘으면 시험에서 떨어집니다.
+- 들어온 x를 직접 고치지 않습니다.
+- 모든 가중치가 답에 쓰여야 합니다. 가중치가 아닌 저장 값(buffer)은 둘 수 없습니다. 거리나 위치에 따른 값이 필요하면 forward 안에서 torch.arange(T, device=x.device)로 만드십시오.
+- 가중치 40,000개 이하, 코드 6,000자 이하, 배우기 한 번(16묶음 x 64낱자)이 CPU에서 0.4초 이하. 낱자 수 T에 대해 반복문을 돌리면 느려서 떨어지기 쉽습니다.
+- 쓸 수 없는 것: import, while, try, 밑줄로 시작하는 이름(__init__만 예외), .to() .cuda() .cpu() .item() .numpy() .tolist() .apply() .register_buffer(), getattr류, print, 파일이나 인터넷에 닿는 모든 것. 장치는 x.device를 인자로 넘겨 맞추십시오.
+
+# 좋은 발명
+- 받은 자료(아이가 한 말, 시험 기록, 구조)에서 **지금 무엇이 안 되고 있는지**를 먼저 읽고, 그것을 겨냥하십시오.
+- 이미 있는 부품과 하는 일이 달라야 합니다. 크기만 다른 합성곱이나 평균은 발명이 아닙니다. 예를 들어 여러 간격을 건너뛰며 보는 것, 특징끼리 곱해 조건을 거는 것, 최근 값의 최댓값이나 변화량을 보는 것, 문지기(게이트)를 두는 것처럼 계산의 모양이 다른 것을 생각해 보십시오.
+- 이전에 발명한 부품이 있으면 그 결과(시험에서의 이득)를 보고, 같은 생각을 되풀이하지 마십시오.
+- 단순한 것이 좋습니다. 30번 만에 배우기 시작해야 합니다.
+
+# 답하는 형식
+- name: 부품의 이름. 한글 2~6자, 하는 일을 드러내게 (예: "건너보기")
+- idea: 무엇을 겨냥했고 어떻게 작동하는지 두세 문장 (한국어). 양육자가 읽습니다.
+- where: "앞"(입력 쪽) 또는 "뒤"(출력 쪽) 가운데 이 부품에 더 알맞은 자리
+- code: 위 형식의 파이썬 코드 (class Part 하나)
+"""
+
+INVENTOR_SCHEMA = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "idea": {"type": "string"},
+                   "where": {"type": "string", "enum": ["앞", "뒤"]}, "code": {"type": "string"}},
+    "required": ["name", "idea", "where", "code"],
+    "additionalProperties": False,
+}
+
+
+class Inventor(Agent):
+    """새로운 종류의 부품을 코드로 써 온다. done({"name", "idea", "where", "code"})
+    코드를 믿고 쓰는 것이 아니다: evai.invent의 검사와 격리 시험을 통과해야 후보가 된다."""
+    name, system, schema, effort, max_tokens = "부품 발명", INVENTOR_SYSTEM, INVENTOR_SCHEMA, "high", 20000
+
+    def __init__(self, client, model=MODEL, budget=40):
+        super().__init__(client, model, budget)
+
+    def invent(self, report, done, failed=None):
+        text = ("아이의 지금 상태입니다. 새로운 종류의 부품을 하나 발명해 주십시오.\n\n"
+                + json.dumps(report, ensure_ascii=False, indent=1))
+        if failed:                                          # 앞선 시도가 시험에 떨어졌을 때
+            text += ("\n\n방금 내신 코드는 시험에 떨어졌습니다. 까닭을 보고 고쳐서 다시 내 주십시오.\n"
+                     f"<떨어진 까닭>\n{failed['why']}\n</떨어진 까닭>\n<그 코드>\n{failed['code']}\n</그 코드>")
+        self.ask(text, lambda a: done(a if a and all(isinstance(a.get(k), str) for k in INVENTOR_SCHEMA["required"])
+                                      else None))
+
+
+class RuleJudge:
+    """실험용 가짜 양육자의 판단: 함수 rule(아이의 말, 반응) -> 점수.  곧바로 답한다."""
+
+    def __init__(self, rule):
+        self.rule, self.calls = rule, 0
+
+    def ready(self):
+        return True
+
+    def judge(self, history, said, reaction, done):
+        self.calls += 1
+        done({"score": float(self.rule(said, reaction)), "about_child": True, "reason": "규칙"})
+
+    def status(self):
+        return {"부른 횟수": self.calls}

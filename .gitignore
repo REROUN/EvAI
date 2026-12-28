@@ -1,0 +1,13 @@
+# 키우는 아이의 상태: 가중치, 나눈 대화, 성장 일지 (개인 기록이고 용량이 큼)
+life/
+*.pt
+
+# 키와 개인 설정
+.env
+.claude/settings.local.json
+
+# 파이썬, 편집기
+__pycache__/
+*.pyc
+.idea/
+.vscode/

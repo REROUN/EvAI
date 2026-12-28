@@ -1,0 +1,429 @@
+"""마음: 듣기, 말하기, 읽기를 하나의 흐름으로 잇고, 겪은 것을 파일로 남긴다.
+
+  흐름   : 들은 말, 한 말, 읽은 글이 겪은 순서대로 한 줄로 이어진다. 512낱자가 모일 때마다 배운다.
+  듣기   : <사용자> 표시를 붙여 흐름에 넣고, 기다리지 않고 바로 배운다.
+  말하기 : 지금까지의 흐름 뒤에 <나> 표시를 붙이고 낱자를 하나씩 뽑는다.
+           자기가 한 말은 흐름에 남지만(다음 말의 맥락) 맞히도록 배우지는 않는다.
+  읽기   : 읽을 글 폴더의 글을 조금씩 이어 읽는다.
+  평가   : 내가 한 말 뒤에 온 반응을 듣고 드는 '느낌'이 보상이다. 기대보다 좋았던 말은 더 하도록,
+           나빴던 말은 덜 하도록 되새긴다.
+           이 아이는 글자밖에 못 보아서 목소리나 표정을 느낄 수 없다. 그래서 처음에는 에이전트가
+           그 감각을 대신한다(글에서 양육자의 마음을 읽어 준다). 아이의 느낌이 그것과 맞아 갈수록
+           에이전트의 몫을 줄이고, 아이 자신의 느낌으로 넘어간다.
+  기록   : life/experience.jsonl (겪은 일), life/diary.jsonl (성장 일지), life/state.pt (뇌와 기억)
+"""
+
+import json
+import os
+import random
+import threading
+import time
+
+import torch
+
+from . import invent
+from .brain import PARTS, BrainConfig
+from .life import Life, LifeConfig
+from .senses import ME, TEXT, UNKNOWN, USER, show, to_jamo
+
+SPECIALS = 4            # 사전의 앞 4칸: <사용자>, <나>, <글>, <모름>
+
+
+def living_config():
+    """켜 두고 키울 때의 설정. 오래 켜 두어도 기억과 크기가 끝없이 불어나지 않게 한다."""
+    return LifeConfig(replay=8, grow=True,
+                      brake=True,               # 자라도 효과가 없으면, 그리고 클수록, 드물게 자란다
+                      novelty_sigma=4.0,        # 글마다 오차가 출렁이는 것을 '새로움'으로 착각하지 않는다
+                      grow_max=64,              # 한 번에 노드 64개까지만
+                      trial=True,               # 자랄 때 후보들을 복사본으로 시험해 보고 고른다
+                      prune=True,               # 오래 쓰이지 않은 노드는 지워서 빈자리로 돌린다
+                      nodes_limit=200000,       # 켜진 노드 전체의 상한 (약 2600만 가중치)
+                      memory_max=200000)        # 기억하는 묶음 20만 개 (약 1300만 낱자, 40MB)
+
+
+class Mind:
+    def __init__(self, home="life", library="library", device=None, seed=0, cfg=None, brain_cfg=None,
+                 judge=None, architect=None, inventor=None, praise=1.0, echo=0.0):
+        self.home, self.library = home, library
+        self.judge, self.architect, self.inventor = judge, architect, inventor  # 학습 보조 에이전트 (없어도 된다)
+        self.inventions = []                    # 시험을 통과한 발명된 부품 [{"kind", "idea", "where", "code"}]
+        self.inventing = False                  # 발명 에이전트의 답을 기다리는 중인가
+        self.invented_at = 0                    # 마지막으로 발명을 맡겼을 때의 시험 횟수
+        self.praise = praise                    # 평가를 배움에 반영하는 세기
+        self.echo = echo                        # 들은 말을 속으로 따라 하는 세기 (0 = 따라 하지 않음)
+        self.last = None                        # 방금 한 말 (반응을 기다리는 중)
+        self.turns = []                         # 최근 대화 [(누가, 글)]
+        self.agree = []                         # [(반응을 듣고 스스로 예측한 느낌, 받은 점수)] 최근 것
+        self.judged = 0                         # 평가를 받은 횟수
+        self.asking = False                     # 성장 설계 에이전트의 답을 기다리는 중인가
+        self.advised_at = -1                    # 마지막으로 제안을 받았을 때의 시험 횟수
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.lock = threading.RLock()           # 대화와 읽기가 동시에 뇌를 건드리지 않게 한다
+        self.rng = random.Random(seed)
+        os.makedirs(home, exist_ok=True)
+        os.makedirs(library, exist_ok=True)
+        self.past = []                          # 이미 배운 흐름의 끝부분 (맥락으로 쓴다)
+        self.buf, self.buf_w = [], []           # 아직 배우지 않은 낱자 번호와, 배울 대상인지
+        self.places = {}                        # 글마다 어디까지 읽었는지
+        self.count = {"들음": 0, "말함": 0, "읽음": 0}   # 겪은 낱자 수
+        self.errors = []                        # 최근 오차
+        self.texts = {}                         # 읽을 글 (파일 이름 -> [바뀐 시각, 내용])
+        self.reading = {}                       # 아직 기록하지 않은 읽기 (파일 이름 -> 읽은 글자 수)
+        self.reading_at = time.time()
+        self.born = not os.path.exists(self._path("state.pt"))
+        if self.born:
+            self.life = Life(cfg or living_config(), brain_cfg or BrainConfig(), self.device, seed)
+        else:
+            self.life = Life.load(self._path("state.pt"), self.device)
+            for key in ("trial", "prune"):                      # 예전에 태어난 아이에게도 새 기능을 켜 준다
+                if key not in self.life.saved_settings:
+                    setattr(self.life.cfg, key, getattr(living_config(), key))
+            if os.path.exists(self._path("mind.json")):         # 없으면 흐름만 새로 시작한다
+                with open(self._path("mind.json"), encoding="utf-8") as f:
+                    d = json.load(f)
+                self.past, self.buf, self.buf_w = d["past"], d["buf"], d["buf_w"]
+                self.places, self.count = d["places"], d["count"]
+                self.agree, self.judged = d.get("agree", []), d.get("judged", 0)
+                self.turns = [tuple(t) for t in d.get("turns", [])]
+                self.inventions, self.invented_at = d.get("inventions", []), d.get("invented_at", 0)
+                for inv in self.inventions:                     # 아직 붙지 않은 발명도 부품 목록에 다시 올린다
+                    invent.register(inv["kind"], inv["code"])
+        self.chunk = self.life.cfg.batch * self.life.cfg.window
+        self.diary_at = self.life.step
+
+    def _path(self, name):
+        return os.path.join(self.home, name)
+
+    # ---- 흐름과 배우기 ----
+
+    def _feed(self, source, text, weight):
+        """글을 낱자 번호로 바꿔 흐름에 잇는다. 출처 표시는 언제나 맞히도록 배운다."""
+        ids = self.life.vocab.encode([source] + to_jamo(text))
+        self.life.brain.expand_vocab(len(self.life.vocab))      # 처음 보는 낱자의 자리를 마련
+        self.buf += ids
+        self.buf_w += [1.0] + [weight] * (len(ids) - 1)
+        return len(ids) - 1
+
+    def _context(self):
+        """말할 때 돌아보는 최근 흐름."""
+        return (self.past + self.buf)[-self.life.brain.cfg.context + 1:]
+
+    def _learn(self, now=False):
+        """512낱자가 모일 때마다 배운다. now=True면 모자라도 지난 흐름으로 앞을 채워 바로 배운다."""
+        chunk = self.chunk
+        while len(self.buf) > chunk:
+            self._step(self.buf[:chunk + 1], self.buf_w[:chunk + 1], False)
+            self.past = self.buf[:chunk]
+            del self.buf[:chunk], self.buf_w[:chunk]
+        if now and any(w > 0 for w in self.buf_w[1:]):
+            need = chunk + 1 - len(self.buf)
+            old = self.past[-need:]
+            pad = [self.life.vocab.index[UNKNOWN]] * (need - len(old)) + old    # 아주 처음에는 <모름>으로 채움
+            self._step(pad + self.buf, [0.0] * need + self.buf_w, True)         # 채운 부분은 보기만 한다
+            self.past = (self.past + self.buf[:-1])[-chunk:]
+            del self.buf[:-1], self.buf_w[:-1]
+
+    def _step(self, ids, w, talk):
+        err = self.life.learn(torch.tensor(ids), w, talk)
+        if err is not None:
+            self.errors = (self.errors + [err])[-50:]
+        if self.life.step - self.diary_at >= 200:
+            self._diary()
+        self._consult()
+
+    # ---- 듣기와 말하기 ----
+
+    def hear(self, text):
+        with self.lock:
+            ahead = self._context()[-self.life.cfg.window:]
+            n = self._feed(USER, text + "\n", 1.0)
+            heard = self.buf[-(n + 1):]                         # <사용자> + 낱자들 + 줄바꿈
+            self.count["들음"] += n
+            self._learn(now=True)
+            if self.echo:                                       # 속으로 따라 하기: 같은 말을 내가 하는 것처럼 배운다
+                me = self.life.vocab.index[ME]
+                row, w = self._row(ahead + [me] + heard[1:], [0.0] * (len(ahead) + 1) + [self.echo] * n)
+                self.life.reflect([row], [w], [float("nan")])
+            self._log({"종류": "들음", "글": text})
+            last, self.last, before = self.last, None, list(self.turns)
+            self.turns = (self.turns + [("양육자", text)])[-8:]
+            if last:                                            # 내가 한 말에 대한 반응일 수 있다
+                self._evaluate({**last, "반응": heard, "반응 글": text}, before)
+
+    # ---- 자기 말을 평가해서 배우기 ----
+
+    def _evaluate(self, item, before):
+        """반응을 듣고 평가한다. 감각 에이전트가 있으면 양육자의 마음을 읽어 달라고 하고,
+        없으면 스스로의 느낌이 믿을 만할 때만 그것으로 평가한다."""
+        if self.judge and self.judge.ready():
+            self.judge.judge(before, item["글"], item["반응 글"], lambda a: self._reflect(item, a))
+        elif (self.trust() or 0) >= 0.7:
+            self._reflect(item, None)
+
+    def _row(self, seq, weights=None):
+        """낱자 번호의 줄을 배울 묶음 하나(window+1칸)로 만든다. weights: 낱자마다, 그 낱자를 내놓도록 배우는 세기."""
+        W, unk = self.life.cfg.window, self.life.vocab.index[UNKNOWN]
+        weights = (weights or [0.0] * len(seq))[-(W + 1):]
+        seq = seq[-(W + 1):]
+        pad = W + 1 - len(seq)
+        return [unk] * pad + seq, ([0.0] * pad + weights)[1:]
+
+    def _feel_after(self, item):
+        """반응까지 듣고 난 뒤, 스스로 예측하는 느낌."""
+        return self.life.brain.feeling(self._row(item["앞"] + item["말"] + item["반응"])[0][1:])
+
+    def _reflect(self, item, answer):
+        """평가 = 받은 느낌 - 말하기 전의 기대.  기대보다 좋았으면 그 말을 더 하도록, 나빴으면 덜 하도록 배운다.
+        함께 배우는 것: (말하기 전) 이 상황에서 기대할 느낌, (말한 뒤) 이 말의 느낌, (반응을 들은 뒤) 이 반응의 느낌.
+        세 번째가 '어떤 말이 칭찬인지'를 스스로 알아 가는 길이다."""
+        with self.lock:
+            guess = max(-1.0, min(1.0, self._feel_after(item)))     # 반응을 듣고 스스로 느낀 것 (배우기 전에)
+            if answer is None:                                  # 감각 에이전트 없이: 스스로의 느낌만으로
+                sensed, mine, r = None, 1.0, guess
+            elif answer.get("about_child") is False:            # 내 말과 상관없는 반응이면 평가하지 않는다
+                self._log({"종류": "평가 건너뜀", "말": item["글"], "반응": item["반응 글"],
+                           "까닭": answer.get("reason", "")})
+                return
+            else:
+                sensed = max(-1.0, min(1.0, float(answer["score"])))    # 에이전트가 읽어 준 양육자의 마음
+                mine = max(0.0, self.trust() or 0.0)            # 스스로의 느낌이 맞아 온 만큼 그것을 믿는다
+                r = (1 - mine) * sensed + mine * guess          # 보상 = 내 느낌 (처음에는 거의 에이전트가 읽어 준 대로)
+            gain = max(-1.0, min(1.0, r - item["기대"])) * self.praise
+            unk = self.life.vocab.index[UNKNOWN]
+            ahead, said, heard = item["앞"], item["말"], item["반응"]
+            teach = float("nan") if sensed is None else sensed  # 느낌 예측은 에이전트가 읽어 준 값으로만 바로잡는다
+            rows = [self._row(ahead + said + heard[:1],         # 내 말: <나> 표시 뒤의 낱자들에 평가를 싣는다
+                              [0.0] * (len(ahead) + 1) + [gain] * (len(said) - 1) + [0.0]),
+                    self._row(ahead + said[:2]),                # 말하기 직전 (<나> 표시까지 본 상태)
+                    self._row(ahead + said + heard + [unk])]    # 반응까지 들은 뒤
+            self.life.reflect([x for x, _ in rows], [w for _, w in rows], [teach] * 3)
+            self.judged += 1
+            if sensed is not None:
+                self.agree = (self.agree + [(guess, sensed)])[-200:]
+            self._log({"종류": "평가", "말": item["글"], "반응": item["반응 글"],
+                       "에이전트가 읽은 마음": sensed, "스스로 느낀 것": round(guess, 2),
+                       "스스로의 몫": round(mine, 2), "느낌": round(r, 2),
+                       "기대": round(item["기대"], 2), "평가": round(gain, 2),
+                       "까닭": (answer or {}).get("reason", "스스로의 느낌")})
+
+    def trust(self):
+        """스스로의 느낌 예측이 받은 점수와 얼마나 맞는지 (상관계수, -1~1). 자료가 모자라면 None."""
+        if len(self.agree) < 30:
+            return None
+        a, b = zip(*self.agree)
+        ma, mb = sum(a) / len(a), sum(b) / len(b)
+        va, vb = sum((x - ma) ** 2 for x in a), sum((y - mb) ** 2 for y in b)
+        if va < 1e-9 or vb < 1e-9:
+            return None
+        return sum((x - ma) * (y - mb) for x, y in zip(a, b)) / (va * vb) ** 0.5
+
+    # ---- 성장 설계 에이전트 ----
+
+    def _consult(self):
+        """자랄 때 시험해 볼 후보를 미리 받아 둔다. 시험을 한 번 치를 때마다 새로 묻는다."""
+        life = self.life
+        if (self.inventor and not self.inventing and len(life.trials) >= 3
+                and len(life.trials) - self.invented_at >= 5 and self.inventor.ready()):
+            self.inventing, self.invented_at = True, len(life.trials)     # 시험을 다섯 번 치를 때마다 발명을 하나 맡긴다
+            report = self._report()
+            self.inventor.invent(report, lambda a: self._invented(a, report))
+        if life.suggested or life.step < 300:
+            return
+        if not self.architect or not self.architect.ready():
+            life.suggested = self._untried()                    # 설계 에이전트가 없어도 발명된 부품은 시험에 올린다
+        elif not self.asking and len(life.trials) != self.advised_at:
+            self.asking, self.advised_at = True, len(life.trials)
+            self.architect.advise(self._report(), self._advised)
+
+    # ---- 부품 발명 에이전트 ----
+
+    def _tries(self, kind):
+        """그 발명이 복사본 시험에 오른 기록: [이득, ...]"""
+        return [c["이득"] for t in self.life.trials for c in t["후보"] if f"'{kind}'" in c["후보"]]
+
+    def _untried(self):
+        """아직 시험에 세 번 오르지 않은 발명들을 성장 후보로."""
+        return [{"what": inv["kind"], "where": inv["where"]} for inv in self.inventions
+                if len(self._tries(inv["kind"])) < 3]
+
+    def _invented(self, answer, report, second=False):
+        """에이전트가 써 온 코드를 파일로 남기고, 검사와 격리 시험을 거쳐 통과하면 부품 목록에 올린다.
+        떨어지면 까닭을 알려 주고 한 번 더 맡긴다. (에이전트의 일꾼 쪽에서 돈다. 아이의 배움을 막지 않는다)"""
+        if not answer:
+            self.inventing = False
+            return
+        kind = "".join(ch for ch in answer["name"] if ch.isalnum())[:12] or "새부품"
+        while kind in PARTS:
+            kind += "2"
+        folder = self._path("parts")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, kind + ".py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("".join(f"# {ln}\n" for ln in answer["idea"].splitlines()) + answer["code"].strip() + "\n")
+        result = invent.test_file(path)
+        with self.lock:
+            self._log({"종류": "부품 발명", "이름": kind, "생각": answer["idea"], "시험": result,
+                       "파일": path if result["ok"] else path + ".rejected"})
+            if result["ok"]:
+                invent.register(kind, answer["code"])
+                self.inventions.append({"kind": kind, "idea": answer["idea"], "where": answer["where"],
+                                        "code": answer["code"], "weights": result.get("weights")})
+                self.life.suggested = self.life.suggested + self._untried()[-1:]
+        if not result["ok"]:
+            os.replace(path, path + ".rejected")                # 떨어진 코드도 읽어 볼 수 있게 남겨 둔다
+            if not second and self.inventor.ready():
+                self.inventor.invent(report, lambda a: self._invented(a, report, True),
+                                     failed={"why": result["why"], "code": answer["code"]})
+                return
+        self.inventing = False
+
+    def _report(self):
+        life, brain = self.life, self.life.brain
+        parts = []
+        for kind, i in brain.order:
+            if kind == "기본":
+                a, m = brain.blocks[i].attn, brain.blocks[i].mlp
+                parts.append({"종류": "기본 블록", "block": i, "머리": int(a.alive.sum()),
+                              "노드": int(m.alive.sum()),
+                              "거의 안 쓰이는 노드": int((m.use[m.alive] < 0.01).sum())})
+            else:
+                spec = brain.extra_specs[i]
+                parts.append({"종류": spec["kind"], **spec["kw"]})
+        ctl = life.controller
+        return {
+            "배운 횟수": life.step, "가중치 수": brain.cost(), "사전(낱자 종류)": len(life.vocab),
+            "구조 (입력 쪽 -> 출력 쪽)": parts,
+            "최근 오차 (낱자당 비트)": round(sum(self.errors) / len(self.errors), 3) if self.errors else None,
+            "요구 (새 노드나 머리가 낼 수 있는 효과, 블록별)": {
+                kind: {str(i): round(v, 4) for i, v in d.items()} for kind, d in life.last_demand.items()},
+            "조절기": {"효과 없이 자란 횟수(연속)": getattr(ctl, "misses", None),
+                    "제동 배수": getattr(ctl, "backoff", None)},
+            "성장 기록 (최근)": [{"배운 횟수": e["step"], "까닭": e["why"], "한 일": e.get("한 일", e["what"])}
+                           for e in life.events[-8:]],
+            "시험 기록 (최근)": life.trials[-6:],
+            "발명된 부품 (이전의 발명과 그 결과)": [
+                {"이름": inv["kind"], "생각": inv["idea"], "가중치": inv.get("weights"),
+                 "복사본 시험에서의 이득": self._tries(inv["kind"]),
+                 "붙었는가": inv["kind"] in brain.size()["부품"]} for inv in self.inventions],
+            "아이가 혼자 내놓은 말": [self.mumble(60) for _ in range(4)],
+            "최근 대화": [f"{who}: {text}" for who, text in self.turns[-6:]],
+        }
+
+    def _advised(self, plan):
+        with self.lock:
+            self.asking = False
+            if plan and plan["candidates"]:
+                self.life.suggested = plan["candidates"] + self._untried()
+                self._log({"종류": "설계 제안", "읽기": plan["reading"], "후보": plan["candidates"]})
+
+    @torch.no_grad()
+    def _babble(self, context, length):
+        """맥락 뒤에 올 낱자를 확률대로 하나씩 뽑는다. 줄이 끝나거나 출처 표시가 나오면 멈춘다."""
+        vocab, brain = self.life.vocab, self.life.brain
+        ids, said = list(context), []
+        for _ in range(length):
+            ctx = torch.tensor([ids[-brain.cfg.context:]], device=self.device)
+            nxt = torch.multinomial(brain(ctx, len(vocab))[0, -1].softmax(-1), 1).item()
+            if nxt < SPECIALS or vocab.tokens[nxt] == "\n":
+                if said:
+                    break
+                continue                            # 아직 아무 말도 안 했으면 다시 뽑는다
+            ids.append(nxt)
+            said.append(nxt)
+        return said
+
+    def speak(self, length=80):
+        with self.lock:
+            ahead = self._context()
+            ctx = ahead + [self.life.vocab.index[ME]]
+            hope = self.life.brain.feeling(ctx)                         # 말하기 전의 기대
+            said = show(self._babble(ctx, length), self.life.vocab)
+            n = self._feed(ME, said + "\n", 0.0)        # 자기 말은 따라 배우지 않는다. 평가가 오면 그때 배운다
+            self.count["말함"] += n
+            self.last = {"앞": ahead[-self.life.cfg.window:], "말": self.buf[-(n + 1):], "글": said, "기대": hope}
+            self.turns = (self.turns + [("아이", said)])[-8:]
+            self._learn()
+            self._log({"종류": "말함", "글": said})
+            return said
+
+    def mumble(self, length=80):
+        """혼잣말: 아무 맥락 없이 내놓는 말. 흐름에 남기지 않는다."""
+        with self.lock:
+            return show(self._babble([self.life.vocab.index[TEXT]], length), self.life.vocab)
+
+    # ---- 읽기 ----
+
+    def books(self):
+        names = sorted(n for n in os.listdir(self.library) if n.lower().endswith(".txt"))
+        for n in names:
+            t = os.path.getmtime(os.path.join(self.library, n))
+            if n not in self.texts or self.texts[n][0] != t:
+                with open(os.path.join(self.library, n), encoding="utf-8-sig", errors="replace") as f:
+                    self.texts[n] = [t, f.read()]
+        return [n for n in names if self.texts[n][1].strip()]
+
+    def read(self, chars=2000):
+        """읽을 글 하나를 골라 지난번에 멈춘 곳부터 조금 읽는다. 읽은 낱자 수를 돌려준다."""
+        with self.lock:
+            books = self.books()
+            if not books:
+                return 0
+            name = self.rng.choice(books)           # 지금은 아무거나 고른다. 스스로 고르기는 뒤 단계
+            text = self.texts[name][1]
+            start = self.places.get(name, 0)
+            if start >= len(text):
+                start = 0                           # 다 읽었으면 처음부터 다시
+            piece = text[start:start + chars]
+            self.places[name] = start + len(piece)
+            n = self._feed(TEXT, piece, 1.0)
+            self.count["읽음"] += n
+            self._learn()
+            self.reading[name] = self.reading.get(name, 0) + len(piece)
+            if time.time() - self.reading_at >= 60:
+                self._log_reading()
+            return n
+
+    def _log_reading(self):
+        """읽기는 아주 잦아서 1분에 한 번씩 모아서 기록한다."""
+        if self.reading:
+            self._log({"종류": "읽음", "글자 수": self.reading,
+                       "오차": round(sum(self.errors) / len(self.errors), 3) if self.errors else None})
+        self.reading, self.reading_at = {}, time.time()
+
+    # ---- 기록 ----
+
+    def _log(self, item):
+        with open(self._path("experience.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"시각": time.strftime("%Y-%m-%d %H:%M:%S"), "배운 횟수": self.life.step,
+                                **item}, ensure_ascii=False) + "\n")
+
+    def _diary(self):
+        """성장 일지: 그 시점의 오차, 크기, 그리고 혼자 내놓은 말 한 줄."""
+        self.diary_at = self.life.step
+        with open(self._path("diary.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"시각": time.strftime("%Y-%m-%d %H:%M:%S"), **self.status(),
+                                "혼잣말": self.mumble(60)}, ensure_ascii=False) + "\n")
+
+    def status(self):
+        with self.lock:
+            size, cfg = self.life.brain.size(), self.life.brain.cfg
+            return {"배운 횟수": self.life.step,
+                    "오차": round(sum(self.errors) / len(self.errors), 3) if self.errors else None,
+                    "블록": size["블록"], "머리": sum(size["머리"]), "노드": sum(size["노드"]),
+                    "노드 자리": cfg.nodes_max, "사전": len(self.life.vocab),
+                    "부품": size["부품"], "자란 횟수": len(self.life.events), "기억": self.life.mem_n,
+                    "겪은 낱자": dict(self.count), "평가받은 말": self.judged,
+                    "느낌 예측이 맞는 정도": None if self.trust() is None else round(self.trust(), 2)}
+
+    def save(self):
+        """뇌와 기억을 저장한다. 쓰다가 꺼져도 이전 저장이 망가지지 않게, 다 쓴 뒤에 바꿔 놓는다."""
+        with self.lock:
+            self._log_reading()
+            self.life.save(self._path("state.tmp"))
+            with open(self._path("mind.tmp"), "w", encoding="utf-8") as f:
+                json.dump({"past": self.past, "buf": self.buf, "buf_w": self.buf_w,
+                           "places": self.places, "count": self.count,
+                           "agree": self.agree, "judged": self.judged, "turns": self.turns,
+                           "inventions": self.inventions, "invented_at": self.invented_at}, f)
+            os.replace(self._path("state.tmp"), self._path("state.pt"))
+            os.replace(self._path("mind.tmp"), self._path("mind.json"))

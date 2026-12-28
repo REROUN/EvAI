@@ -1,0 +1,253 @@
+"""4단계 시험: 새 부품, 후보 시험, 노드 정리, 자기 말 평가. 실행:  python check_stage4.py"""
+
+import os
+import sys
+import tempfile
+
+import torch
+
+from evai.agents import RuleJudge, _clean_plan, _clean_score
+from evai.brain import Brain, BrainConfig
+from evai.life import Life, LifeConfig
+from evai.mind import Mind
+from evai.nursery import make
+from evai.senses import ME, from_jamo
+
+sys.stdout.reconfigure(encoding="utf-8")
+device = "cuda" if torch.cuda.is_available() else "cpu"
+failed = []
+
+
+def check(name, ok, detail=""):
+    print(f"[{'통과' if ok else '실패'}] {name} {detail}")
+    if not ok:
+        failed.append(name)
+
+
+print("== 새 부품 ==")
+torch.manual_seed(0)
+brain, n = Brain(BrainConfig()).to(device), 40
+x = torch.randint(0, n, (2, 64), device=device)
+before = brain(x, n)
+did = [brain.apply(a, 1) for a in (
+    {"what": "이웃", "where": "앞", "kernel": 3}, {"what": "범위", "where": "뒤"}, {"what": "블록", "where": "앞"},
+    {"what": "머리", "block": 0, "far": True}, {"what": "노드", "block": 1, "n": 20},
+    {"what": "묶음", "steps": [{"what": "이웃", "kernel": 5, "hidden": 16}, {"what": "노드", "block": 0, "n": 4}]})]
+check("부품 여섯 가지를 붙임", all(did), f"\n   " + "\n   ".join(did))
+check("붙이는 순간 답이 바뀌지 않음", (brain(x, n) - before).abs().max().item() < 1e-5)
+check("모르는 동작과 지나친 값은 걸러짐", brain.apply({"what": "삭제"}) is None
+      and "9개씩" in brain.apply({"what": "이웃", "kernel": 999, "hidden": 99999}))
+opt = torch.optim.Adam(brain.parameters(), 1e-2)
+for _ in range(30):
+    opt.zero_grad()
+    brain.loss_rows(x, n).mean().backward()
+    opt.step()
+x2 = x.clone()
+x2[:, -1] = (x2[:, -1] + 1) % n
+check("새 부품도 뒤의 낱자를 미리 보지 않음", (brain(x2, n)[:, :-1] - brain(x, n)[:, :-1]).abs().max().item() < 1e-5)
+check("새 부품이 배움에 쓰임", all(float(p.out.abs().sum()) > 0 for p in brain.extras))
+
+print("== 삶: 후보 시험, 정리, 저장 ==")
+torch.manual_seed(0)
+text = [t for stage in (1, 2, 3) for t in make(stage, 40000, stage)]
+cfg = LifeConfig(replay=8, grow=True, trial=True, prune=True, prune_every=5, prune_age=100)
+life = Life(cfg, BrainConfig(), device)
+chunk = cfg.batch * cfg.window
+for i in range(0, len(text) - chunk - 1, chunk):
+    life.learn(text[i:i + chunk + 1])
+size = life.brain.size()
+check("후보 시험을 거쳐 자람", len(life.trials) > 0,
+      f"(시험 {len(life.trials)}번, 지금 {size})")
+tr = life.trials[-1]["후보"]
+check("시험 기록에 후보마다 이득과 비용이 남음", all({"후보", "이득", "늘어난 가중치", "점수", "뽑힘"} <= set(c) for c in tr),
+      "\n   " + "\n   ".join(str(c) for c in tr))
+check("뽑힌 후보는 많아야 하나이고 점수가 기준을 넘음",
+      sum(c["뽑힘"] for c in tr) <= 1 and all(c["점수"] > cfg.trial_margin for c in tr if c["뽑힘"]))
+life.suggested = [{"what": "범위", "where": "앞", "hidden": 8, "까닭": "시험"}]
+life._grow([{"what": "노드", "block": 0}], "시험")
+check("바깥에서 넣어 준 후보가 시험에 들어가고, 한 번 쓰면 비워짐",
+      any("범위" in c["후보"] and "8개" in c["후보"] for c in life.trials[-1]["후보"]) and not life.suggested)
+
+m = life.brain.blocks[0].mlp
+life.brain.grow_nodes(0, 30, life.step - 1000)              # 쓰이지 않는 노드 30개를 일부러 만든다 (출력 가중치 0)
+nodes = int(m.alive.sum())
+test = text[:2049]
+err = life.measure(test)
+life._prune()
+check("쓰이지 않는 노드를 지움", int(m.alive.sum()) <= nodes - 30, f"({nodes} -> {int(m.alive.sum())}개)")
+check("지운 뒤에도 오차가 같음", abs(life.measure(test) - err) < 0.01, f"({err:.3f} -> {life.measure(test):.3f})")
+
+path = os.path.join(tempfile.mkdtemp(), "state.pt")
+life.save(path)
+again = Life.load(path, device)
+check("다른 종류의 부품이 있어도 저장하고 불러오면 같음",
+      abs(again.measure(test) - life.measure(test)) < 1e-4 and again.brain.order == life.brain.order
+      and again.brain.size() == life.brain.size(), f"(흐름 {again.brain.order})")
+again.learn(text[:chunk + 1])
+check("불러온 뒤에도 배움", again.step == life.step + 1)
+
+print("== 자기 말을 평가해서 배우기 ==")
+home = tempfile.mkdtemp()
+lib = os.path.join(home, "library")
+os.makedirs(lib)
+with open(os.path.join(lib, "a.txt"), "w", encoding="utf-8") as f:
+    f.write(from_jamo(text))
+scores = iter([1.0] * 500)
+mind = Mind(os.path.join(home, "life"), lib, judge=RuleJudge(lambda said, reaction: next(scores)))
+while mind.count["읽음"] < 60000:
+    mind.read()
+
+
+def chance(mind, ahead, said):
+    """ahead 뒤에 said를 말할 확률의 로그 (낱자마다 더한 값)."""
+    ids = torch.tensor([ahead + said], device=mind.device)
+    logp = mind.life.brain(ids, len(mind.life.vocab))[0].log_softmax(-1)
+    return sum(logp[len(ahead) + i - 1, t].item() for i, t in enumerate(said) if i > 0)
+
+
+mind.hear("엄마 어디")
+said = mind.speak(12)
+item = dict(mind.last)
+p0 = chance(mind, item["앞"], item["말"])
+mind.hear("우와 잘했어")
+p1 = chance(mind, item["앞"], item["말"])
+check("좋은 반응을 받은 말은 다시 할 확률이 오름", p1 > p0, f"('{said}': {p0:.2f} -> {p1:.2f})")
+check("평가가 기록되고 기억에 남음", mind.judged == 1 and bool((mind.life.mem_w[:mind.life.mem_n] > 0).any())
+      and bool((~torch.isnan(mind.life.mem_v[:mind.life.mem_n])).any()))
+
+mind.judge = RuleJudge(lambda said, reaction: -1.0)
+said = mind.speak(12)
+item = dict(mind.last)
+p0 = chance(mind, item["앞"], item["말"])
+for _ in range(3):                                          # 같은 말에 나쁜 반응이 세 번
+    mind._reflect({**item, "반응": mind.life.vocab.encode(["<사용자>", "ㅇ", "ㅏ", "\n"]), "반응 글": "아"},
+                  {"score": -1.0})
+p1 = chance(mind, item["앞"], item["말"])
+check("나쁜 반응을 받은 말은 다시 할 확률이 내림", p1 < p0, f"('{said}': {p0:.2f} -> {p1:.2f})")
+
+judged = mind.judged
+mind._reflect({**item, "반응": mind.life.vocab.encode(["<사용자>", "ㅇ", "ㅏ", "\n"]), "반응 글": "아"},
+              {"score": 0.0, "about_child": False, "reason": "딴 얘기"})
+check("내 말과 상관없는 반응은 평가하지 않음", mind.judged == judged)
+
+import json
+react = {**item, "반응": mind.life.vocab.encode(["<사용자>", "ㅇ", "ㅏ", "\n"]), "반응 글": "아"}
+
+
+def last_feeling():
+    with open(os.path.join(home, "life", "experience.jsonl"), encoding="utf-8") as f:
+        return [json.loads(ln) for ln in f if '"평가"' in ln][-1]
+
+
+mind.agree = []
+mind._reflect(react, {"score": 1.0})
+first = last_feeling()
+check("스스로의 느낌을 아직 못 믿을 때는 에이전트가 읽어 준 대로 느낌", first["스스로의 몫"] == 0 and first["느낌"] == 1.0,
+      f"(스스로 느낀 것 {first['스스로 느낀 것']:+.2f}, 쓴 느낌 {first['느낌']:+.2f})")
+mind.agree = [(i / 40, i / 40) for i in range(40)]          # 스스로의 느낌이 늘 맞아 온 것처럼 꾸민다
+mind._reflect(react, {"score": 1.0})
+later = last_feeling()
+check("스스로의 느낌이 맞아 올수록 그것이 보상이 됨",
+      later["스스로의 몫"] > 0.9 and abs(later["느낌"] - later["스스로 느낀 것"]) < 0.1,
+      f"(스스로의 몫 {later['스스로의 몫']}, 에이전트 +1.00, 스스로 느낀 것 {later['스스로 느낀 것']:+.2f}, 쓴 느낌 {later['느낌']:+.2f})")
+mind.agree = []
+
+mind.judge = None
+judged = mind.judged
+mind.hear("물 줘")
+mind.speak(12)
+mind.hear("그래")
+check("판단해 줄 이가 없고 스스로의 예측도 아직 못 믿으면 평가하지 않음", mind.judged == judged)
+
+mind.save()
+back = Mind(os.path.join(home, "life"), lib)
+check("평가 기록이 저장됨", back.judged == mind.judged and len(back.agree) == len(mind.agree))
+ahead = back._context() + [back.life.vocab.index[ME]]
+check("느낌 예측이 숫자로 나옴", -5 < back.life.brain.feeling(ahead) < 5, f"({back.life.brain.feeling(ahead):+.3f})")
+
+print("== 에이전트의 답 다듬기 ==")
+check("점수는 -1~1로 맞추고, 아이의 말에 대한 반응이 아니면 0",
+      _clean_score({"score": 7, "about_child": True})["score"] == 1.0
+      and _clean_score({"score": 0.8, "about_child": False})["score"] == 0.0 and _clean_score({"score": "좋음"}) is None)
+plan = _clean_plan({"reading": "r", "candidates": [
+    {"steps": [{"what": "이웃", "block": 0, "where": "앞", "n": 0, "kernel": 4, "hidden": 8, "far": False}], "why": "a"},
+    {"steps": [{"what": "노드", "block": 1, "where": "", "n": 16, "kernel": 0, "hidden": 0, "far": False},
+               {"what": "머리", "block": 1, "where": "", "n": 0, "kernel": 0, "hidden": 0, "far": True}], "why": "b"}]})
+check("설계 에이전트의 답이 뇌가 받는 동작으로 바뀜",
+      plan["candidates"][0] == {"what": "이웃", "kernel": 4, "hidden": 8, "where": "앞", "까닭": "a"}
+      and plan["candidates"][1]["what"] == "묶음" and plan["candidates"][1]["steps"][1] == {"what": "머리", "block": 1, "far": True},
+      f"\n   {plan['candidates']}")
+
+print("== 에이전트가 발명한 부품 ==")
+from evai import invent
+from evai.brain import PARTS
+
+GOOD = """class Part(nn.Module):
+    hidden = 16
+
+    def __init__(self, width):
+        super().__init__()
+        self.a = nn.Linear(width, 16)
+        self.b = nn.Linear(width, 16)
+
+    def forward(self, x):
+        T = x.shape[1]
+        prev = F.pad(x, (0, 0, 2, 0))[:, :T]
+        return torch.tanh(self.a(x)) * torch.sigmoid(self.b(prev))
+"""
+PEEK = GOOD.replace("prev = F.pad(x, (0, 0, 2, 0))[:, :T]", "prev = x.mean(1, keepdim=True).expand(-1, T, -1)")
+BAD = [GOOD.replace("class Part", "import os\nclass Part"),                       # 다른 것을 불러옴
+       GOOD.replace("T = x.shape[1]", "T = x.shape[1]\n        torch.save(x, 'x.pt')"),   # 파일에 씀
+       GOOD.replace("T = x.shape[1]", "T = x.shape[1]\n        open('x.txt', 'w')"),
+       GOOD.replace("T = x.shape[1]", "T = x.shape[1]\n        k = x.__class__.__mro__"),  # 밑줄 이름으로 빠져나가기
+       GOOD.replace("T = x.shape[1]", "T = x.shape[1]\n        eval('1')"),
+       GOOD + "\nPart(64)\n"]                                                   # 클래스 밖의 코드
+check("위험한 코드는 실행하기 전에 걸러짐", all(invent.check_code(c) for c in BAD) and invent.check_code(GOOD) is None,
+      "".join(f"\n   - {invent.check_code(c)}" for c in BAD))
+
+
+class FakeInventor:
+    """정해 둔 답을 차례로 내놓는 가짜 발명 에이전트."""
+
+    def __init__(self, answers):
+        self.answers, self.failed = answers, []
+
+    def ready(self):
+        return bool(self.answers)
+
+    def invent(self, report, done, failed=None):
+        self.failed.append(failed)
+        done(self.answers.pop(0))
+
+
+fake = FakeInventor([{"name": "문지기", "idea": "앞의 낱자로 문을 여닫는다", "where": "앞", "code": GOOD}])
+back.inventor = fake
+back._invented({"name": "엿보기", "idea": "평균을 본다", "where": "뒤", "code": PEEK}, {})
+parts_dir = os.path.join(home, "life", "parts")
+check("뒤의 낱자를 미리 보는 부품은 격리 시험에서 떨어지고, 까닭과 함께 한 번 더 맡겨짐",
+      fake.failed and "미리" in fake.failed[0]["why"] and os.path.exists(os.path.join(parts_dir, "엿보기.py.rejected")),
+      f"({fake.failed[0]['why'] if fake.failed else ''})")
+check("시험을 통과한 부품은 목록에 오르고, 코드가 파일로 남고, 다음 성장의 후보가 됨",
+      [i["kind"] for i in back.inventions] == ["문지기"] and "문지기" in PARTS and not back.inventing
+      and os.path.exists(os.path.join(parts_dir, "문지기.py")) and {"what": "문지기", "where": "앞"} in back.life.suggested)
+
+brain, n = back.life.brain, len(back.life.vocab)
+x = torch.tensor([ahead], device=brain.embed.device)
+with torch.no_grad():
+    before = brain(x, n)
+    did = brain.apply({"what": "문지기", "where": "앞"}, back.life.step)
+    after = brain(x, n)
+check("발명된 부품도 붙이는 순간에는 답이 바뀌지 않음", did is not None and torch.equal(before, after), f"({did})")
+back.life.learn(make(1, 2000, 5))
+with torch.no_grad():
+    learned = brain(x, n)
+back.save()
+del PARTS["문지기"]
+again = Mind(os.path.join(home, "life"), lib)
+with torch.no_grad():
+    same = again.life.brain(x, len(again.life.vocab))
+check("발명된 부품이 저장되고, 다시 켜면 코드에서 되살아남",
+      "문지기" in str(again.life.brain.size()["부품"]) and (same - learned).abs().max().item() < 1e-5
+      and [i["kind"] for i in again.inventions] == ["문지기"], f"({again.life.brain.size()['부품']})")
+
+print("\n" + ("모두 통과" if not failed else f"실패: {failed}"))
