@@ -14,7 +14,9 @@
 """
 
 import json
+import math
 import os
+import re
 import random
 import threading
 import time
@@ -43,9 +45,15 @@ def living_config():
 
 class Mind:
     def __init__(self, home="life", library="library", device=None, seed=0, cfg=None, brain_cfg=None,
-                 judge=None, architect=None, inventor=None, praise=1.0, echo=0.0):
+                 judge=None, architect=None, inventor=None, praise=1.0, echo=0.0,
+                 study=0, study_rounds=3, ponder=30, study_strength=0.5):
         self.home, self.library = home, library
         self.judge, self.architect, self.inventor = judge, architect, inventor  # 학습 보조 에이전트 (없어도 된다)
+        # 찾아 배우기: 말을 들으면 읽을 글에서 관련된 짧은 문장을 study개 찾아, 그 말에 대한 대답처럼 배운다.
+        # 들은 자리에서 study_rounds번, 그 뒤로 한가할 때마다 곱씹어서 모두 ponder번까지 되풀이한다.
+        self.study, self.study_rounds, self.ponder_max, self.study_strength = study, study_rounds, ponder, study_strength
+        self.recent = []                        # 곱씹을 거리: 최근에 들은 말 [{"앞", "들음", "글", "횟수"}]
+        self.index = None                       # 읽을 글에서 뽑은 짧은 문장들과 찾아보기 표
         self.inventions = []                    # 시험을 통과한 발명된 부품 [{"kind", "idea", "where", "code"}]
         self.inventing = False                  # 발명 에이전트의 답을 기다리는 중인가
         self.invented_at = 0                    # 마지막으로 발명을 맡겼을 때의 시험 횟수
@@ -145,10 +153,83 @@ class Mind:
                 row, w = self._row(ahead + [me] + heard[1:], [0.0] * (len(ahead) + 1) + [self.echo] * n)
                 self.life.reflect([row], [w], [float("nan")])
             self._log({"종류": "들음", "글": text})
+            if self.study:
+                item = {"앞": ahead, "들음": heard, "글": text, "횟수": 0}
+                self.recent = (self.recent + [item])[-4:]
+                found = [self._study(item) for _ in range(self.study_rounds)]
+                self._log({"종류": "찾아 배움", "들은 말": text, "찾은 글": found[0]})
             last, self.last, before = self.last, None, list(self.turns)
             self.turns = (self.turns + [("양육자", text)])[-8:]
             if last:                                            # 내가 한 말에 대한 반응일 수 있다
                 self._evaluate({**last, "반응": heard, "반응 글": text}, before)
+
+    # ---- 찾아 배우기: 들은 말과 관련된 글을 찾아, 그 말에 대한 대답처럼 배운다 ----
+
+    def _sentences(self):
+        """읽을 글에서 짧은 문장만 뽑고, 두 글자 조각으로 찾아볼 수 있는 표를 만든다. (글이 바뀌면 다시 만든다)"""
+        books = self.books()
+        key = tuple((n, self.texts[n][0]) for n in books)
+        if not self.index or self.index["key"] != key:
+            room = self.life.cfg.window - 14                    # 한 묶음 안에 '들은 말의 끝 + 내 차례 + 문장'이 들어가야 한다
+            sents = set()
+            for n in books:
+                for s in re.split(r"(?<=[.!?~])\s+|\n", self.texts[n][1]):
+                    s = s.strip()
+                    if 2 <= len(s) <= 20 and len(to_jamo(s)) <= room:
+                        sents.add(s)
+            sents, table = sorted(sents), {}
+            for i, s in enumerate(sents):
+                for g in self._grams(s):
+                    table.setdefault(g, []).append(i)
+            self.index = {"key": key, "sents": sents, "table": table}
+        return self.index
+
+    @staticmethod
+    def _grams(text):
+        """낱말 안의 두 글자 조각들. 한 글자짜리 낱말은 그 글자 그대로."""
+        out = set()
+        for word in re.findall(r"[가-힣0-9]+", text):
+            out.update([word] if len(word) == 1 else [word[j:j + 2] for j in range(len(word) - 1)])
+        return out
+
+    def lookup(self, text, k):
+        """들은 말과 낱말 조각이 겹치는 짧은 문장을 k개 고른다. 드문 조각이 겹칠수록 높게 치고, 그 가운데서 골고루 뽑는다."""
+        idx = self._sentences()
+        sents, table, score = idx["sents"], idx["table"], {}
+        for g in self._grams(text):
+            hits = table.get(g, [])
+            if hits and len(hits) < len(sents) / 4:             # 어디에나 나오는 조각은 단서가 못 된다
+                rare = math.log(len(sents) / len(hits))
+                for i in hits:
+                    score[i] = score.get(i, 0.0) + rare
+        if not score:
+            return []
+        best = sorted(score, key=lambda i: -score[i] / (4 + len(sents[i])) ** 0.5)[:k * 4]
+        return [sents[i] for i in self.rng.sample(best, min(k, len(best)))]
+
+    def _study(self, item):
+        """한 번 곱씹기: 들은 말을 속으로 따라 하고, 관련된 문장들을 찾아 그 말 뒤에 내가 하는 말처럼 배운다."""
+        vocab, me = self.life.vocab, self.life.vocab.index[ME]
+        found = self.lookup(item["글"], self.study)
+        ahead, heard = item["앞"], item["들음"]
+        rows = [self._row(ahead + [me] + heard[1:], [0.0] * (len(ahead) + 1) + [self.echo or 0.3] * (len(heard) - 1))]
+        for s in found:
+            ids = vocab.encode(to_jamo(s + "\n"))
+            rows.append(self._row(ahead + heard + [me] + ids,
+                                  [0.0] * (len(ahead) + len(heard) + 1) + [self.study_strength] * len(ids)))
+        self.life.brain.expand_vocab(len(vocab))
+        self.life.reflect([r for r, _ in rows], [w for _, w in rows], [float("nan")] * len(rows))
+        item["횟수"] += 1
+        return found
+
+    def ponder(self):
+        """한가할 때 곱씹기: 최근에 들은 말 가운데 덜 곱씹은 것을 한 번 더 배운다. 할 것이 없으면 False."""
+        with self.lock:
+            todo = [it for it in self.recent if it["횟수"] < self.ponder_max]
+            if not self.study or not todo:
+                return False
+            self._study(min(todo, key=lambda it: it["횟수"]))
+            return True
 
     # ---- 자기 말을 평가해서 배우기 ----
 

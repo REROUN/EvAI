@@ -178,6 +178,21 @@ check("설계 에이전트의 답이 뇌가 받는 동작으로 바뀜",
       and plan["candidates"][1]["what"] == "묶음" and plan["candidates"][1]["steps"][1] == {"what": "머리", "block": 1, "far": True},
       f"\n   {plan['candidates']}")
 
+print("== 찾아 배우기 ==")
+seeker = Mind(os.path.join(home, "life"), lib, study=6, echo=0.3)
+got = seeker.lookup("엄마 해봐", 6)
+check("들은 말과 낱말이 겹치는 짧은 문장을 찾음", len(got) == 6 and sum("엄마" in g for g in got) >= 4, f"({got})")
+check("겹치는 낱말이 없으면 아무것도 찾지 않음", seeker.lookup("크흐흫", 6) == [])
+steps = seeker.life.step
+seeker.hear("엄마 해봐")
+logged = [json.loads(ln) for ln in open(os.path.join(home, "life", "experience.jsonl"), encoding="utf-8") if '"찾아 배움"' in ln]
+check("말을 들으면 찾은 문장을 배우고 기록에 남김", bool(logged) and logged[-1]["들은 말"] == "엄마 해봐"
+      and seeker.recent[-1]["횟수"] == seeker.study_rounds)
+done = sum(seeker.ponder() for _ in range(40))
+check("한가할 때 곱씹되, 정한 횟수까지만", done == seeker.ponder_max - seeker.study_rounds and not seeker.ponder(), f"({done}번 더 곱씹음)")
+said = [seeker.speak(30) for _ in range(10)]
+check("곱씹은 뒤에는 들은 낱말이 든 짧은 말을 함", sum("엄마" in s for s in said) >= 5 and max(map(len, said)) <= 30, f"({said[:5]})")
+
 print("== 에이전트가 발명한 부품 ==")
 from evai import invent
 from evai.brain import PARTS

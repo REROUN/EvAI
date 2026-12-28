@@ -38,7 +38,11 @@ def main():
     ap.add_argument("--library", default="library", help="읽을 글(.txt)을 두는 폴더")
     ap.add_argument("--prenatal", type=int, default=200000, help="태어나기 전에 읽을 낱자 수")
     ap.add_argument("--rest", type=float, default=0.02, help="읽기 사이에 쉬는 시간(초)")
-    ap.add_argument("--no-read", action="store_true", help="대화 중에 글을 읽지 않는다")
+    ap.add_argument("--read", action="store_true",
+                    help="한가할 때 읽을 글을 처음부터 차례로 읽는다 (기본은 읽지 않고, 들은 말과 관련된 글만 찾아 배운다)")
+    ap.add_argument("--no-read", action="store_true", help=argparse.SUPPRESS)      # 예전 옵션. 이제 기본이라 아무 일도 하지 않는다
+    ap.add_argument("--study", type=int, default=8, help="말을 들을 때 찾아서 배우는 관련 문장의 수 (0 = 끔)")
+    ap.add_argument("--ponder", type=int, default=30, help="들은 말 하나를 곱씹는 횟수")
     ap.add_argument("--echo", type=float, default=0.3, help="들은 말을 속으로 따라 하는 세기 (0 = 끔)")
     ap.add_argument("--no-agents", action="store_true", help="학습 보조 에이전트를 쓰지 않는다")
     ap.add_argument("--invent", action="store_true",
@@ -63,7 +67,8 @@ def main():
         else:
             print(f"학습 보조 에이전트 없이 켭니다: {why}")
 
-    mind = Mind(a.home, a.library, judge=judge, architect=architect, inventor=inventor, echo=a.echo)
+    mind = Mind(a.home, a.library, judge=judge, architect=architect, inventor=inventor, echo=a.echo,
+                study=a.study, ponder=a.ponder)
     print(f"장치: {mind.device}")
     if mind.born:
         print("새로 태어납니다.")
@@ -92,8 +97,11 @@ def main():
         saved = time.time()
         while not stop.is_set():
             try:
-                if a.no_read or not mind.read():
-                    stop.wait(1.0)
+                busy = mind.ponder()                    # 최근에 들은 말을 곱씹는다
+                if a.read:
+                    busy = bool(mind.read()) or busy
+                if not busy:
+                    stop.wait(0.5)
                 if time.time() - saved > 300:
                     mind.save()
                     saved = time.time()
