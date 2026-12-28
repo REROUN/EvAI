@@ -368,7 +368,8 @@ class Mind:
             books = self.books()
             if not books:
                 return 0
-            name = self.rng.choice(books)           # 지금은 아무거나 고른다. 스스로 고르기는 뒤 단계
+            # 글의 길이에 비례해서 고른다 (작은 글만 되풀이해 읽지 않도록). 스스로 고르기는 뒤 단계
+            name = self.rng.choices(books, weights=[len(self.texts[b][1]) for b in books])[0]
             text = self.texts[name][1]
             start = self.places.get(name, 0)
             if start >= len(text):

@@ -11,3 +11,6 @@ __pycache__/
 *.pyc
 .idea/
 .vscode/
+
+# 읽을 글을 받을 때의 원문 보관함 (collect_library.py)
+library_cache/

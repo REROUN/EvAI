@@ -89,8 +89,9 @@ python check_stage4.py
 | `evai/invent.py` | 발명된 부품의 코드 검사와 격리 시험 |
 | `evai/nursery.py` | 연습용 아기 말 만들기 |
 | `live.py` | 켜 두고 대화하는 프로그램 |
+| `collect_library.py` | 읽을 글을 위키문헌, 위키백과에서 받아 다듬는 프로그램 |
 | `experiment_*.py`, `results/` | 실험과 그 결과 |
-| `library/` | 읽을 글 |
+| `library/` | 읽을 글. 받은 글의 출처와 이용 조건은 `library/출처.md` |
 
 아이의 상태(`life/`)는 가중치와 나눈 대화가 들어 있어 저장소에 올리지 않습니다.
 
