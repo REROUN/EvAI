@@ -46,12 +46,26 @@ def living_config():
 class Mind:
     def __init__(self, home="life", library="library", device=None, seed=0, cfg=None, brain_cfg=None,
                  judge=None, architect=None, inventor=None, praise=1.0, echo=0.0,
-                 study=0, study_rounds=3, ponder=30, study_strength=0.5):
+                 study=0, study_rounds=3, ponder=30, study_strength=0.5, tutor=None, think=6, read_batch=8, breath=0,
+                 library_study=False):
         self.home, self.library = home, library
         self.judge, self.architect, self.inventor = judge, architect, inventor  # 학습 보조 에이전트 (없어도 된다)
-        # 찾아 배우기: 말을 들으면 읽을 글에서 관련된 짧은 문장을 study개 찾아, 그 말에 대한 대답처럼 배운다.
+        # 곱씹기: 말을 들으면 그 말에 대한 대답을 study개까지 여러 번 되새겨 배운다. 대답은 스스로 낸 것에서만 온다
+        # (길잡이가 통한다고 본 대답, 또는 예전의 비슷한 대화에서 한 대답). 읽을 글에서 문장을 찾아 대답처럼 배우는
+        # 방식(library_study)은 아이가 글을 읽고 제대로 답할 수 있게 된 뒤에 쓸 것이라, 지금은 켜는 길을 막아 두었다.
         # 들은 자리에서 study_rounds번, 그 뒤로 한가할 때마다 곱씹어서 모두 ponder번까지 되풀이한다.
         self.study, self.study_rounds, self.ponder_max, self.study_strength = study, study_rounds, ponder, study_strength
+        # 길잡이: 말을 들으면 대답을 think개 속으로 떠올려 길잡이 에이전트에게 보인다. 통하는 것이 있으면 그것을,
+        # 없으면 예전의 비슷한 대화를 떠올린다.
+        self.tutor, self.think = tutor, think
+        # 숨: 한 번에 낼 수 있는 말의 길이(낱자 수). 아기는 숨이 짧아 옹알이도 짧다. 통하는 말을 하게 될수록 길어진다.
+        # 0이면 스스로 정한다 (breath()). 글을 아무리 많이 읽어도 말이 글의 긴 줄을 닮아 길어지지 않게 하는 타고난 한계다.
+        self.breath_fixed = breath
+        self.fluent = []                        # 최근에 스스로 통하는 대답을 떠올렸는지 (True/False)
+        # 떠올리기: 통하는 대답을 못 떠올렸으면, 예전에 비슷한 말을 들었을 때 자기가 한 대답과 그때 받은 느낌을 떠올려
+        # 칭찬받은 대답은 더 하도록, 꾸중 들은 대답은 덜 하도록 배운다. (읽을 글에서 찾는 것은 library_study를 켤 때만)
+        self.episodes = []                      # 겪은 대화: {"물음", "대답", "느낌"}
+        self.library_study = library_study
         self.recent = []                        # 곱씹을 거리: 최근에 들은 말 [{"앞", "들음", "글", "횟수"}]
         self.index = None                       # 읽을 글에서 뽑은 짧은 문장들과 찾아보기 표
         self.inventions = []                    # 시험을 통과한 발명된 부품 [{"kind", "idea", "where", "code"}]
@@ -94,9 +108,15 @@ class Mind:
                 self.agree, self.judged = d.get("agree", []), d.get("judged", 0)
                 self.turns = [tuple(t) for t in d.get("turns", [])]
                 self.inventions, self.invented_at = d.get("inventions", []), d.get("invented_at", 0)
+                self.fluent = d.get("fluent", [])
+                self.episodes = d.get("episodes", [])
+            if not self.episodes:
+                self.episodes = self._episodes_from_log()
                 for inv in self.inventions:                     # 아직 붙지 않은 발명도 부품 목록에 다시 올린다
                     invent.register(inv["kind"], inv["code"])
         self.chunk = self.life.cfg.batch * self.life.cfg.window
+        # 경험 속도: 글이 많이 쌓여 있으면 한 번에 read_batch묶음까지 겪는다 (GPU에서는 묶음이 커도 걸리는 시간이 거의 같다)
+        self.read_batch = max(self.life.cfg.batch, read_batch)
         self.diary_at = self.life.step
 
     def _path(self, name):
@@ -118,11 +138,12 @@ class Mind:
 
     def _learn(self, now=False):
         """512낱자가 모일 때마다 배운다. now=True면 모자라도 지난 흐름으로 앞을 채워 바로 배운다."""
-        chunk = self.chunk
+        chunk, W = self.chunk, self.life.cfg.window
         while len(self.buf) > chunk:
-            self._step(self.buf[:chunk + 1], self.buf_w[:chunk + 1], False)
-            self.past = self.buf[:chunk]
-            del self.buf[:chunk], self.buf_w[:chunk]
+            k = min((len(self.buf) - 1) // W, self.read_batch) * W      # 쌓인 만큼 한꺼번에
+            self._step(self.buf[:k + 1], self.buf_w[:k + 1], False)
+            self.past = self.buf[:k][-chunk:]
+            del self.buf[:k], self.buf_w[:k]
         if now and any(w > 0 for w in self.buf_w[1:]):
             need = chunk + 1 - len(self.buf)
             old = self.past[-need:]
@@ -156,8 +177,15 @@ class Mind:
             if self.study:
                 item = {"앞": ahead, "들음": heard, "글": text, "횟수": 0}
                 self.recent = (self.recent + [item])[-4:]
-                found = [self._study(item) for _ in range(self.study_rounds)]
-                self._log({"종류": "찾아 배움", "들은 말": text, "찾은 글": found[0]})
+                if self.tutor and self.tutor.ready():
+                    self._think(item)                           # 대답을 떠올려 길잡이에게 보인다 (답은 나중에 온다)
+                elif self.library_study:
+                    found = [self._study(item) for _ in range(self.study_rounds)]
+                    self._log({"종류": "찾아 배움", "들은 말": text, "찾은 글": found[0]})
+                else:
+                    self._remind(item)
+                    for _ in range(self.study_rounds):
+                        self._study(item)
             last, self.last, before = self.last, None, list(self.turns)
             self.turns = (self.turns + [("양육자", text)])[-8:]
             if last:                                            # 내가 한 말에 대한 반응일 수 있다
@@ -210,22 +238,115 @@ class Mind:
     def _study(self, item):
         """한 번 곱씹기: 들은 말을 속으로 따라 하고, 관련된 문장들을 찾아 그 말 뒤에 내가 하는 말처럼 배운다."""
         vocab, me = self.life.vocab, self.life.vocab.index[ME]
-        found = self.lookup(item["글"], self.study)
-        ahead, heard = item["앞"], item["들음"]
-        rows = [self._row(ahead + [me] + heard[1:], [0.0] * (len(ahead) + 1) + [self.echo or 0.3] * (len(heard) - 1))]
-        for s in found:
+        ahead, heard, rows = item["앞"], item["들음"], []
+        if item.get("답"):                                      # 길잡이가 짚어 준 대답 (스스로 낸 것이면 더 세게)
+            found = self.rng.sample(item["답"], min(self.study, len(item["답"])))
+            pairs = [(s, 1.0 if item.get("맞힘") else self.study_strength) for s in found]
+        elif item.get("떠올림"):                                # 예전에 비슷한 말에 내가 한 대답과 그때의 느낌
+            pairs = item["떠올림"]
+            found = [s for s, _ in pairs]
+        elif self.library_study:                                # 들은 말을 따라 하고, 읽을 글에서 찾는다
+            found = self.lookup(item["글"], self.study)
+            pairs = [(s, self.study_strength) for s in found]
+            rows.append(self._row(ahead + [me] + heard[1:],
+                                  [0.0] * (len(ahead) + 1) + [self.echo or 0.3] * (len(heard) - 1)))
+        else:                                                   # 떠올릴 것이 없다: 곱씹을 것도 없다
+            item["횟수"] = self.ponder_max
+            return []
+        for s, strength in pairs:
             ids = vocab.encode(to_jamo(s + "\n"))
             rows.append(self._row(ahead + heard + [me] + ids,
-                                  [0.0] * (len(ahead) + len(heard) + 1) + [self.study_strength] * len(ids)))
+                                  [0.0] * (len(ahead) + len(heard) + 1) + [strength] * len(ids)))
         self.life.brain.expand_vocab(len(vocab))
         self.life.reflect([r for r, _ in rows], [w for _, w in rows], [float("nan")] * len(rows))
         item["횟수"] += 1
         return found
 
+    def recall(self, text, k=None):
+        """예전에 비슷한 말을 들었을 때의 대화를 떠올린다. [(그때 내 대답, 배우는 세기)]를 돌려준다.
+        세기 = 그때의 느낌 x 지금 말과 닮은 정도.  칭찬받은 대답은 양수(더 하도록), 꾸중 들은 대답은 음수(덜 하도록).
+        꾸중 쪽은 약하게 싣는다: 하지 말 것을 세게 밀어내면 다른 말까지 함께 무너진다."""
+        grams, room, seen = self._grams(text), self.life.cfg.window - 14, {}
+        for ep in self.episodes:
+            other = self._grams(ep["물음"])
+            sim = len(grams & other) / max(1, len(grams | other))
+            if sim >= 0.34 and ep["대답"] and len(to_jamo(ep["대답"])) <= room:
+                seen.setdefault(ep["대답"], []).append((sim, ep["느낌"], ep["물음"]))
+        out = []
+        for said, hits in seen.items():
+            sim = max(h[0] for h in hits)
+            felt = sum(h[1] for h in hits) / len(hits)                  # 같은 대답을 여러 번 했으면 느낌의 평균
+            if abs(felt) >= 0.1:
+                out.append((said, round(felt * sim * (1.0 if felt > 0 else 0.3), 3), hits[-1][2], round(felt, 2)))
+        out.sort(key=lambda o: -abs(o[1]))
+        return out[:k or self.study]
+
+    def _remind(self, item):
+        """곱씹을 거리를 예전 대화에서 떠올려 채운다."""
+        found = self.recall(item["글"])
+        item["떠올림"] = [(said, w) for said, w, _, _ in found]
+        self._log({"종류": "떠올림", "들은 말": item["글"],
+                   "떠올린 대화": [{"그때 들은 말": q, "내 대답": said, "그때의 느낌": felt} for said, _, q, felt in found]})
+        return found
+
+    def _think(self, item):
+        """대답을 여러 개 속으로 떠올려 길잡이에게 보인다. (입 밖에 내지 않으므로 흐름에는 남기지 않는다)"""
+        ctx = self._context() + [self.life.vocab.index[ME]]
+        cands = []
+        for _ in range(self.think):
+            c = self._utter(ctx).strip()
+            if c and c not in cands:
+                cands.append(c)
+        item["기다림"] = True
+        mine = [t for who, t in self.turns if who == "아이"][-4:]
+        self.tutor.teach(list(self.turns), item["글"], cands, mine, lambda a: self._taught(item, cands, a))
+
+    def _taught(self, item, cands, lesson):
+        """길잡이의 답이 왔다. 통하는 후보가 있으면 그것을, 없으면 들려준 본보기를 곱씹을 거리로 삼는다.
+        통하는 것이 없거나 답이 오지 않았으면 예전의 비슷한 대화를 떠올린다."""
+        with self.lock:
+            item.pop("기다림", None)
+            room = self.life.cfg.window - 14
+            fits = lambda s: len(to_jamo(s)) <= room
+            good = [cands[i] for i in lesson["ok"] if fits(cands[i])] if lesson else []
+            if lesson:
+                self.fluent = (self.fluent + [bool(lesson["ok"])])[-100:]
+                item["답"], item["맞힘"] = good or [s for s in lesson["answers"] if fits(s)], bool(good)
+            if not item.get("답") and not self.library_study:   # 통하는 것이 없다: 예전의 비슷한 대화를 떠올린다
+                self._remind(item)
+            for _ in range(self.study_rounds):
+                found = self._study(item)
+            self._log({"종류": "길잡이", "들은 말": item["글"], "떠올린 대답": cands, "통한 대답": good,
+                       "배운 대답": item.get("답") or found, "까닭": lesson["note"] if lesson else "답이 오지 않음"})
+
+    def _episodes_from_log(self):
+        """예전에 태어난 아이: 경험 기록에서 '들은 말 -> 내 대답 -> 받은 느낌'을 되살린다."""
+        path, asked, heard, out = self._path("experience.jsonl"), {}, None, []
+        if not os.path.exists(path):
+            return out
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if e.get("종류") == "들음":
+                    heard = e.get("글")
+                elif e.get("종류") == "말함" and heard:
+                    asked[e.get("글")] = heard
+                elif e.get("종류") == "평가" and e.get("말") in asked and isinstance(e.get("느낌"), (int, float)):
+                    out.append({"물음": asked[e["말"]], "대답": e["말"], "느낌": e["느낌"]})
+        return out[-3000:]
+
+    def fluency(self):
+        """최근 50번 가운데 스스로 통하는 대답을 떠올린 비율. 자료가 모자라면 None. 이 값이 높아지면 길잡이를 뺄 수 있다."""
+        last = self.fluent[-50:]
+        return round(sum(last) / len(last), 2) if len(last) >= 20 else None
+
     def ponder(self):
         """한가할 때 곱씹기: 최근에 들은 말 가운데 덜 곱씹은 것을 한 번 더 배운다. 할 것이 없으면 False."""
         with self.lock:
-            todo = [it for it in self.recent if it["횟수"] < self.ponder_max]
+            todo = [it for it in self.recent if it["횟수"] < self.ponder_max and not it.get("기다림")]
             if not self.study or not todo:
                 return False
             self._study(min(todo, key=lambda it: it["횟수"]))
@@ -279,6 +400,8 @@ class Mind:
                     self._row(ahead + said + heard + [unk])]    # 반응까지 들은 뒤
             self.life.reflect([x for x, _ in rows], [w for _, w in rows], [teach] * 3)
             self.judged += 1
+            if item.get("물음"):                                # 이 대화를 겪은 일로 남긴다 (나중에 비슷한 말을 들으면 떠올린다)
+                self.episodes = (self.episodes + [{"물음": item["물음"], "대답": item["글"], "느낌": round(r, 2)}])[-3000:]
             if sensed is not None:
                 self.agree = (self.agree + [(guess, sensed)])[-200:]
             self._log({"종류": "평가", "말": item["글"], "반응": item["반응 글"],
@@ -413,15 +536,30 @@ class Mind:
             said.append(nxt)
         return said
 
-    def speak(self, length=80):
+    def breath(self):
+        """지금 한 번에 낼 수 있는 낱자 수. 처음에는 12개(서너 글자). 스스로 통하는 대답을 내는 비율만큼 80개까지 길어진다."""
+        return self.breath_fixed or min(80, 12 + int(68 * (self.fluency() or 0.0)))
+
+    def _utter(self, ctx, limit=None):
+        """숨이 닿는 데까지 말한다. 숨이 차서 끊겼으면 글자가 되다 만 낱자는 삼킨다."""
+        limit = limit or self.breath()
+        ids = self._babble(ctx, limit)
+        said = show(ids, self.life.vocab)
+        if len(ids) >= limit:
+            said = re.sub(r"[ㄱ-ㅣ\s]+$", "", said) or said
+        return said
+
+    def speak(self, length=None):
         with self.lock:
             ahead = self._context()
             ctx = ahead + [self.life.vocab.index[ME]]
             hope = self.life.brain.feeling(ctx)                         # 말하기 전의 기대
-            said = show(self._babble(ctx, length), self.life.vocab)
+            said = self._utter(ctx, length)
             n = self._feed(ME, said + "\n", 0.0)        # 자기 말은 따라 배우지 않는다. 평가가 오면 그때 배운다
             self.count["말함"] += n
-            self.last = {"앞": ahead[-self.life.cfg.window:], "말": self.buf[-(n + 1):], "글": said, "기대": hope}
+            asked = [t for who, t in self.turns if who == "양육자"]
+            self.last = {"앞": ahead[-self.life.cfg.window:], "말": self.buf[-(n + 1):], "글": said, "기대": hope,
+                         "물음": asked[-1] if asked else None}
             self.turns = (self.turns + [("아이", said)])[-8:]
             self._learn()
             self._log({"종류": "말함", "글": said})
@@ -443,9 +581,10 @@ class Mind:
                     self.texts[n] = [t, f.read()]
         return [n for n in names if self.texts[n][1].strip()]
 
-    def read(self, chars=2000):
+    def read(self, chars=None):
         """읽을 글 하나를 골라 지난번에 멈춘 곳부터 조금 읽는다. 읽은 낱자 수를 돌려준다."""
         with self.lock:
+            chars = chars or max(2000, self.read_batch * self.life.cfg.window // 2)    # 한 번에 배울 만큼 (글자 하나는 낱자 두 개 남짓)
             books = self.books()
             if not books:
                 return 0
@@ -495,7 +634,8 @@ class Mind:
                     "노드 자리": cfg.nodes_max, "사전": len(self.life.vocab),
                     "부품": size["부품"], "자란 횟수": len(self.life.events), "기억": self.life.mem_n,
                     "겪은 낱자": dict(self.count), "평가받은 말": self.judged,
-                    "느낌 예측이 맞는 정도": None if self.trust() is None else round(self.trust(), 2)}
+                    "느낌 예측이 맞는 정도": None if self.trust() is None else round(self.trust(), 2),
+                    "스스로 통하는 대답을 낸 비율": self.fluency(), "숨(한 번에 내는 낱자 수)": self.breath()}
 
     def save(self):
         """뇌와 기억을 저장한다. 쓰다가 꺼져도 이전 저장이 망가지지 않게, 다 쓴 뒤에 바꿔 놓는다."""
@@ -506,6 +646,7 @@ class Mind:
                 json.dump({"past": self.past, "buf": self.buf, "buf_w": self.buf_w,
                            "places": self.places, "count": self.count,
                            "agree": self.agree, "judged": self.judged, "turns": self.turns,
-                           "inventions": self.inventions, "invented_at": self.invented_at}, f)
+                           "inventions": self.inventions, "invented_at": self.invented_at, "fluent": self.fluent,
+                           "episodes": self.episodes}, f)
             os.replace(self._path("state.tmp"), self._path("state.pt"))
             os.replace(self._path("mind.tmp"), self._path("mind.json"))

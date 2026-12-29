@@ -6,12 +6,12 @@ import tempfile
 
 import torch
 
-from evai.agents import RuleJudge, _clean_plan, _clean_score
+from evai.agents import RuleJudge, RuleTutor, _clean_lesson, _clean_plan, _clean_score
 from evai.brain import Brain, BrainConfig
 from evai.life import Life, LifeConfig
 from evai.mind import Mind
 from evai.nursery import make
-from evai.senses import ME, from_jamo
+from evai.senses import ME, from_jamo, to_jamo
 
 sys.stdout.reconfigure(encoding="utf-8")
 device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -112,6 +112,9 @@ p0 = chance(mind, item["앞"], item["말"])
 mind.hear("우와 잘했어")
 p1 = chance(mind, item["앞"], item["말"])
 check("좋은 반응을 받은 말은 다시 할 확률이 오름", p1 > p0, f"('{said}': {p0:.2f} -> {p1:.2f})")
+check("겪은 대화로 남음 (들은 말, 내 대답, 그때의 느낌)",
+      mind.episodes[-1]["물음"] == "엄마 어디" and mind.episodes[-1]["대답"] == said and mind.episodes[-1]["느낌"] > 0,
+      f"({mind.episodes[-1]})")
 check("평가가 기록되고 기억에 남음", mind.judged == 1 and bool((mind.life.mem_w[:mind.life.mem_n] > 0).any())
       and bool((~torch.isnan(mind.life.mem_v[:mind.life.mem_n])).any()))
 
@@ -179,7 +182,7 @@ check("설계 에이전트의 답이 뇌가 받는 동작으로 바뀜",
       f"\n   {plan['candidates']}")
 
 print("== 찾아 배우기 ==")
-seeker = Mind(os.path.join(home, "life"), lib, study=6, echo=0.3)
+seeker = Mind(os.path.join(home, "life"), lib, study=6, echo=0.3, library_study=True)
 got = seeker.lookup("엄마 해봐", 6)
 check("들은 말과 낱말이 겹치는 짧은 문장을 찾음", len(got) == 6 and sum("엄마" in g for g in got) >= 4, f"({got})")
 check("겹치는 낱말이 없으면 아무것도 찾지 않음", seeker.lookup("크흐흫", 6) == [])
@@ -192,6 +195,67 @@ done = sum(seeker.ponder() for _ in range(40))
 check("한가할 때 곱씹되, 정한 횟수까지만", done == seeker.ponder_max - seeker.study_rounds and not seeker.ponder(), f"({done}번 더 곱씹음)")
 said = [seeker.speak(30) for _ in range(10)]
 check("곱씹은 뒤에는 들은 낱말이 든 짧은 말을 함", sum("엄마" in s for s in said) >= 5 and max(map(len, said)) <= 30, f"({said[:5]})")
+
+print("== 떠올리기 ==")
+rec = Mind(os.path.join(home, "life"), lib, study=6, echo=0.3)
+rec.episodes = [{"물음": "아빠 해봐", "대답": "아빠", "느낌": 0.9}, {"물음": "아빠 해봐", "대답": "멍멍", "느낌": -0.6},
+                {"물음": "밥 먹자", "대답": "응", "느낌": 0.8}]
+got = rec.recall("아빠 해봐라")
+check("비슷한 말을 들었던 때의 대답과 느낌을 떠올림: 칭찬받은 것은 더 하도록, 꾸중 들은 것은 약하게 덜 하도록",
+      [g[0] for g in got] == ["아빠", "멍멍"] and got[0][1] > 0 > got[1][1] and abs(got[1][1]) < abs(got[0][1]), f"({got})")
+check("비슷한 대화가 없으면 아무것도 떠올리지 않음", rec.recall("크흐흫") == [])
+
+
+def like(m, heard, answer):
+    """heard 뒤에 answer를 말할 가능성(로그 확률)."""
+    ids = m.life.vocab.encode(to_jamo(answer))
+    seq = (m._context() + [m.life.vocab.index["<나>"]] + ids)[-200:]
+    logp = m.life.brain(torch.tensor([seq], device=m.device), len(m.life.vocab))[0].log_softmax(-1)
+    return sum(logp[len(seq) - len(ids) - 1 + i, t].item() for i, t in enumerate(ids))
+
+
+rec.hear("아빠 해봐")
+a0, b0 = like(rec, "아빠 해봐", "아빠"), like(rec, "아빠 해봐", "멍멍")
+while rec.ponder():
+    pass
+a1, b1 = like(rec, "아빠 해봐", "아빠"), like(rec, "아빠 해봐", "멍멍")
+check("떠올린 대화로 배움: 칭찬받았던 대답은 할 가능성이 오르고, 꾸중 들었던 대답은 그만큼 오르지 않음",
+      a1 > a0 and (a1 - a0) > (b1 - b0), f"(아빠 {a0:.1f} -> {a1:.1f}, 멍멍 {b0:.1f} -> {b1:.1f})")
+rec.hear("크흐흫")
+check("떠올릴 것이 없으면 곱씹지 않음 (읽을 글로 대신하지 않음)",
+      not rec.recent[-1]["떠올림"] and rec.recent[-1]["횟수"] == rec.ponder_max and not rec.ponder())
+
+print("== 길잡이 ==")
+lessons = iter([{"ok": [], "answers": [], "note": "없음"}, None])
+pupil = Mind(os.path.join(home, "life"), lib, study=6, echo=0.3, think=5, library_study=True,
+             tutor=RuleTutor(lambda heard, cands: next(lessons, None) if "엄마" not in heard else
+                             {"ok": [i for i, c in enumerate(cands) if c.strip(" !~.") == "엄마"], "answers": [], "note": "규칙"}))
+
+
+def lesson_log():
+    with open(os.path.join(home, "life", "experience.jsonl"), encoding="utf-8") as f:
+        return [json.loads(ln) for ln in f if '"길잡이"' in ln][-1]
+
+
+pupil.hear("물 줘 해봐")
+first = lesson_log()
+check("대답을 여러 개 떠올려 길잡이에게 보이고, 통하는 것이 없으면 읽을 글에서 찾아 배움",
+      1 <= len(first["떠올린 대답"]) <= 5 and first["통한 대답"] == [] and any("물" in s for s in first["배운 대답"])
+      and pupil.fluent == [False], f"({first['떠올린 대답'][:3]} -> {first['배운 대답'][:3]})")
+pupil.hear("밥 먹자")
+check("길잡이의 답이 오지 않아도 읽을 글에서 찾아 배움", "오지 않" in lesson_log()["까닭"] and pupil.fluent == [False])
+hits = 0
+for _ in range(12):
+    pupil.hear("엄마 해봐")
+    hits += bool(lesson_log()["통한 대답"])
+    while pupil.ponder():
+        pass
+check("스스로 낸 대답이 통하면 그것을 곱씹고, 통하는 비율이 기록됨", hits >= 3 and sum(pupil.fluent) == hits
+      and pupil.recent[-1].get("맞힘") in (True, False), f"(12번 중 {hits}번 통함, 마지막에 떠올린 대답 {lesson_log()['떠올린 대답']})")
+check("길잡이의 답 다듬기: 범위 밖 번호와 한글이 아닌 글자를 걸러 냄",
+      _clean_lesson({"verdicts": [{"index": 9, "ok": True}, {"index": 1, "ok": True}], "answers": ["x"], "note": ""}, 3)["ok"] == [1]
+      and _clean_lesson({"verdicts": [], "answers": ["아빠 (dad)!", "ABC", "아빠 (dad)!"], "note": ""}, 3)["answers"] == ["아빠 !"]
+      and _clean_lesson({"verdicts": "x"}, 3) is None)
 
 print("== 에이전트가 발명한 부품 ==")
 from evai import invent

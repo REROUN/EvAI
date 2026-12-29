@@ -5,6 +5,9 @@
                   그 감각을 대신한다. 아이의 느낌 예측이 이것을 따라 배우고, 맞아 갈수록 아이 자신의
                   느낌이 보상이 된다. 충분히 맞게 되면 이 에이전트는 빼도 된다.
   Architect     : 아이가 자랄 때 붙여 볼 후보를 제안한다. 고르는 것은 에이전트가 아니라 복사본 시험이다.
+  Tutor         : 길잡이. 양육자의 말에 아이가 속으로 생각해 본 대답들을 보고, 맞는 것이 있으면 그것을 짚어 주고,
+                  하나도 없으면 아이 수준에 맞는 대답을 몇 개 들려준다. 아이는 그것을 곱씹어 배운다.
+                  아이가 스스로 맞는 대답을 내는 비율이 충분히 높아지면 이 에이전트는 빼도 된다.
   Inventor      : 지금 없는 새로운 종류의 부품을 코드로 써 온다. 검사와 격리 시험(evai/invent.py)을 통과해야
                   후보가 되고, 그 뒤에도 복사본 시험에서 이겨야 붙는다.
   RuleJudge     : 실험용. Claude 대신 정해진 규칙으로 점수를 매기는 가짜 양육자.
@@ -17,6 +20,7 @@
 """
 
 import json
+import re
 import queue
 import threading
 
@@ -362,6 +366,141 @@ class Inventor(Agent):
                      f"<떨어진 까닭>\n{failed['why']}\n</떨어진 까닭>\n<그 코드>\n{failed['code']}\n</그 코드>")
         self.ask(text, lambda a: done(a if a and all(isinstance(a.get(k), str) for k in INVENTOR_SCHEMA["required"])
                                       else None))
+
+
+TUTOR_SYSTEM = """당신은 '스스로 자라는 아주 작은 언어 모델'의 대답 길잡이입니다.
+
+# 상황
+- "아이"는 한글 낱자 단위로 다음 낱자를 예측하는 아주 작은 모델입니다. 아무것도 모르는 상태에서 시작해, 양육자(사람)와 글로 대화하며 실시간으로 배웁니다. 지금은 갓 말을 떼는 아기 수준이라, 뜻 없는 소리나 엉뚱한 말을 자주 합니다.
+- 양육자가 말을 걸면, 아이는 대답을 여러 개 속으로 떠올려 봅니다. 당신은 그 후보들을 받습니다.
+- 사람 아기는 어른의 말을 수없이 듣고, 자기가 낸 소리 가운데 통한 것을 되풀이하며 말을 배웁니다. 이 아이는 양육자 한 사람과 나누는 대화가 전부라 그런 본보기가 턱없이 모자랍니다. 당신이 그 모자란 부분을 채웁니다.
+
+# 당신이 하는 일
+1. 아이가 떠올린 후보 하나하나에 대해, 양육자의 말에 대한 대답으로 **통하는지** 가립니다(ok).
+2. 통하는 후보가 **하나도 없을 때만**, 아이가 본보기 대답을 3~5개 리스트를 만듭니다(answers). 통하는 후보가 하나라도 있으면 answers는 빈 목록으로 두십시오.
+
+# 당신의 답이 쓰이는 곳
+- 통한다고 한 후보, 또는 당신이 들려준 본보기를 아이가 "그 말에 대한 내 대답"으로 수십 번 곱씹어 배웁니다. 그러니 잘못 짚으면 엉뚱한 말이 굳습니다.
+- 아이가 스스로 통하는 대답을 내는 비율이 기록됩니다. 그 비율이 충분히 높아지면 당신은 빠집니다. 후하게 봐주면 덜 자란 아이를 혼자 두게 되고, 박하게 보면 아이가 스스로 낸 말을 굳힐 기회를 잃습니다.
+
+# 통하는지 가리는 기준
+말을 갓 배우는 두세 살 아이가 그렇게 대답했을 때, 양육자가 "응, 알아들었어" 하고 받아 줄 만한가를 보십시오.
+- 통함: 양육자가 시킨 말을 따라 함("아빠 해봐" → "아빠", "아빠!"). 물음에 맞는 짧은 대답("밥 먹을래?" → "응", "밥 줘", "싫어"). 양육자의 말에 나온 것을 받아 이어 감("비가 와" → "비 와", "우산"). 인사나 칭찬에 어울리는 반응.
+- 통하지 않음: 뜻 없는 소리나 낱자가 깨진 말("ㅏ빠", "앞빠가"). 양육자의 말과 상관없는 말. 앞부분은 맞지만 뒤에 뜻 없는 말이 붙은 것("아빠 커ㅑㅇ말 가"). 양육자의 말을 통째로 되풀이한 것("아빠 해봐" → "아빠 해봐").
+- 문법이 서툴러도 뜻이 통하면 통하는 것입니다("아빠 좋아", "물 줘"). 맞춤법이 틀려 다른 말이 되면 통하지 않습니다.
+- 후보가 모두 엉터리인 것이 지금은 보통입니다. 그럴 때 억지로 하나를 고르지 마십시오.
+
+# 본보기 대답을 짓는 기준
+- **짧게.** 한 낱말에서 세 낱말, 15자 이내. 받은 자료의 "아이가 최근에 한 말"을 보고 지금 수준보다 반걸음만 앞서게 하십시오. 한 낱말도 제대로 못 하는 아이에게는 한 낱말짜리 대답이 가장 좋은 본보기입니다.
+- **아이의 말투로.** 아이가 양육자에게 하는 말입니다. "아빠!", "응 좋아", "물 줘", "싫어 안 먹어"처럼. 어른의 설명이나 높임말 문장은 쓰지 마십시오.
+- **서로 다르게.** 같은 말의 변주가 아니라 실제로 할 법한 서로 다른 대답을 주십시오. 다만 양육자가 특정한 말을 시켰으면("아빠 해봐") 그 말 자체가 첫째 본보기여야 합니다.
+- **한글과 . ! ? ~ 만.** 로마자, 한자, 숫자, 이모티콘, 따옴표, 괄호는 쓰지 마십시오. 아이의 사전에 없는 글자입니다.
+- 앞선 대화의 흐름에 맞게. 같은 양육자의 말이라도 앞에서 무슨 얘기를 했는지에 따라 알맞은 대답이 달라집니다.
+
+# 답하는 형식
+- verdicts: 후보마다 하나씩, 받은 순서대로. index는 후보의 번호(0부터), ok는 통하면 true.
+- answers: 통하는 후보가 하나도 없을 때만 본보기 대답 3~5개. 있으면 빈 목록.
+- note: 왜 그렇게 가렸는지 한 문장 (한국어). 양육자가 기록에서 읽습니다.
+"""
+
+TUTOR_JUDGE_SYSTEM = """당신은 '스스로 자라는 아주 작은 언어 모델'의 대답 길잡이입니다.
+
+# 상황
+- "아이"는 한글 낱자 단위로 다음 낱자를 예측하는 아주 작은 모델입니다. 아무것도 모르는 상태에서 시작해, 양육자(사람)와 글로 대화하며 실시간으로 배웁니다. 지금은 갓 말을 떼는 아기 수준이라, 뜻 없는 소리나 엉뚱한 말을 자주 합니다.
+- 양육자가 말을 걸면, 아이는 대답을 여러 개 속으로 떠올려 봅니다. 당신은 그 후보들을 받습니다.
+- 사람 아기는 자기가 낸 소리 가운데 어른에게 통한 것을 되풀이하며 말을 배웁니다. 어느 소리가 통했는지는 어른의 표정과 반응으로 압니다. 이 아이는 글자밖에 볼 수 없어서, 자기가 떠올린 말 가운데 어느 것이 통할 만한지 알 길이 없습니다. 당신이 그것을 가려 줍니다.
+
+# 당신이 하는 일
+아이가 떠올린 후보 하나하나에 대해, 양육자의 말에 대한 대답으로 **통하는지** 가립니다. 그것이 전부입니다. 대답을 지어 주거나 고쳐 주지 않습니다.
+
+# 당신의 답이 쓰이는 곳
+- 통한다고 한 후보는 아이가 "그 말에 대한 내 대답"으로 여러 번 곱씹어 굳힙니다. 아이가 굳히는 것은 아이 자신이 낸 말뿐입니다. 그러니 잘못 짚으면 엉뚱한 말이 굳습니다.
+- 통하는 후보가 없으면 아이는 읽을 글(동화, 사전)에서 관련된 문장을 찾아 배웁니다.
+- 아이가 스스로 통하는 대답을 내는 비율이 기록됩니다. 그 비율이 높아질수록 아이는 한 번에 더 길게 말할 수 있게 되고, 충분히 높아지면 당신은 빠집니다. 후하게 봐주면 덜 자란 아이를 혼자 두게 되고, 박하게 보면 아이가 스스로 낸 말을 굳힐 기회를 잃습니다.
+
+# 통하는지 가리는 기준
+말을 갓 배우는 두세 살 아이가 그렇게 대답했을 때, 양육자가 "응, 알아들었어" 하고 받아 줄 만한가를 보십시오.
+- 통함: 양육자가 시킨 말을 따라 함("아빠 해봐" → "아빠", "아빠!"). 물음에 맞는 짧은 대답("밥 먹을래?" → "응", "밥 줘", "싫어"). 양육자의 말에 나온 것을 받아 이어 감("비가 와" → "비 와", "우산"). 인사나 칭찬에 어울리는 반응.
+- 통하지 않음: 뜻 없는 소리나 낱자가 깨진 말("ㅏ빠", "앞빠가"). 양육자의 말과 상관없는 말. 앞부분은 맞지만 뒤에 뜻 없는 말이 붙은 것("아빠 커ㅑㅇ말 가"). 양육자의 말을 통째로 되풀이한 것("아빠 해봐" → "아빠 해봐").
+- 문법이 서툴러도 뜻이 통하면 통하는 것입니다("아빠 좋아", "물 줘"). 맞춤법이 틀려 다른 말이 되면 통하지 않습니다.
+- 후보가 모두 엉터리인 것이 지금은 보통입니다. 그럴 때 억지로 하나를 고르지 마십시오.
+
+# 답하는 형식
+- verdicts: 후보마다 하나씩, 받은 순서대로. index는 후보의 번호(0부터), ok는 통하면 true.
+- note: 왜 그렇게 가렸는지 한 문장 (한국어). 양육자가 기록에서 읽습니다.
+"""
+
+TUTOR_JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdicts": {"type": "array", "items": {
+            "type": "object", "properties": {"index": {"type": "integer"}, "ok": {"type": "boolean"}},
+            "required": ["index", "ok"], "additionalProperties": False}},
+        "note": {"type": "string"},
+    },
+    "required": ["verdicts", "note"],
+    "additionalProperties": False,
+}
+
+TUTOR_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdicts": {"type": "array", "items": {
+            "type": "object", "properties": {"index": {"type": "integer"}, "ok": {"type": "boolean"}},
+            "required": ["index", "ok"], "additionalProperties": False}},
+        "answers": {"type": "array", "items": {"type": "string"}},
+        "note": {"type": "string"},
+    },
+    "required": ["verdicts", "answers", "note"],
+    "additionalProperties": False,
+}
+
+
+class Tutor(Agent):
+    """아이가 떠올린 대답들을 가리고, 통하는 것이 없으면 본보기를 들려준다.
+    done({"ok": [통하는 후보의 번호], "answers": [본보기 대답], "note"})"""
+    name, system, schema, effort, max_tokens = "길잡이", TUTOR_SYSTEM, TUTOR_SCHEMA, "low", 4000
+
+    def __init__(self, client, model=MODEL, budget=3000, examples=False):
+        super().__init__(client, model, budget)
+        self.examples = examples                # 본보기 대답까지 지어 달라고 할 것인가 (기본은 가리기만)
+        if not examples:                        # 가리기만 할 때는 그 일만 적은 프롬프트와 형식을 쓴다
+            self.system, self.schema = TUTOR_JUDGE_SYSTEM, TUTOR_JUDGE_SCHEMA
+
+    def teach(self, history, heard, candidates, recent, done):
+        talk = "\n".join(f"{who}: {text}" for who, text in history) or "(없음)"
+        cands = "\n".join(f"{i}: {c}" for i, c in enumerate(candidates))
+        self.ask(f"<앞선 대화>\n{talk}\n</앞선 대화>\n\n<양육자의 말>\n{heard}\n</양육자의 말>\n\n"
+                 f"<아이가 떠올린 대답 후보>\n{cands}\n</아이가 떠올린 대답 후보>\n\n"
+                 f"<아이가 최근에 한 말>\n" + "\n".join(recent or ["(없음)"]) + "\n</아이가 최근에 한 말>",
+                 lambda a: done(_clean_lesson(a, len(candidates))))
+
+
+def _clean_lesson(a, n):
+    """길잡이의 답을 다듬는다: 후보 번호는 범위 안의 것만, 본보기는 한글과 기본 문장 부호만 남기고 짧은 것만."""
+    if not a or not isinstance(a.get("verdicts"), list) or not isinstance(a.get("answers", []), list):
+        return None
+    ok = sorted({v["index"] for v in a["verdicts"]
+                 if isinstance(v, dict) and v.get("ok") is True and isinstance(v.get("index"), int) and 0 <= v["index"] < n})
+    answers = []
+    for s in a.get("answers", []):
+        s = re.sub(r" +", " ", re.sub(r"[^가-힣 .!?~]", "", s if isinstance(s, str) else "")).strip()
+        if 1 <= len(s) <= 20 and re.search(r"[가-힣]", s) and s not in answers:
+            answers.append(s)
+    return {"ok": ok, "answers": [] if ok else answers[:5], "note": str(a.get("note", ""))}
+
+
+class RuleTutor:
+    """실험과 시험용 길잡이: 정해 둔 규칙으로 바로 답한다. rule(들은 말, 후보들) -> {"ok", "answers", "note"}"""
+
+    def __init__(self, rule):
+        self.rule = rule
+
+    def ready(self):
+        return True
+
+    def teach(self, history, heard, candidates, recent, done):
+        done(self.rule(heard, candidates))
 
 
 class RuleJudge:

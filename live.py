@@ -12,6 +12,9 @@
   학습 보조 에이전트 (Claude API. 키는 --env 파일의 CLAUDE_API_KEY에서 읽는다)
     감각 (반응 판단) : 이 아이는 글자밖에 못 보아서 목소리나 표정을 느낄 수 없다. 에이전트가 글에서
                      양육자의 마음을 읽어 그 감각을 대신한다. 아이의 느낌이 맞아 갈수록 몫이 줄어든다.
+    길잡이           : 말을 들으면 아이가 대답을 여러 개 속으로 떠올린다. 길잡이가 그 가운데 통하는 것을 짚어 주면
+                     아이는 그것을 곱씹어 배운다. 하나도 없으면 예전의 비슷한 대화에서 자기가 한 대답과 그때 받은 느낌을 떠올려 배운다.
+                     아이가 스스로 통하는 대답을 내는 비율이 높아지면 뺀다.
     성장 설계        : 자랄 때 시험해 볼 부품 후보를 제안한다
     부품 발명        : (--invent로 켤 때만) 지금 없는 새로운 종류의 부품을 코드로 써 온다. 코드 검사와
                      격리 시험을 통과한 것만 후보가 되고, 복사본 시험에서 이겨야 붙는다.
@@ -38,11 +41,15 @@ def main():
     ap.add_argument("--library", default="library", help="읽을 글(.txt)을 두는 폴더")
     ap.add_argument("--prenatal", type=int, default=200000, help="태어나기 전에 읽을 낱자 수")
     ap.add_argument("--rest", type=float, default=0.02, help="읽기 사이에 쉬는 시간(초)")
+    ap.add_argument("--batch", type=int, default=128,
+                    help="글을 읽을 때 한 번에 겪는 묶음 수 (묶음 하나는 낱자 64개). 클수록 같은 시간에 많이 읽는다")
     ap.add_argument("--read", action="store_true",
                     help="한가할 때 읽을 글을 처음부터 차례로 읽는다 (기본은 읽지 않고, 들은 말과 관련된 글만 찾아 배운다)")
     ap.add_argument("--no-read", action="store_true", help=argparse.SUPPRESS)      # 예전 옵션. 이제 기본이라 아무 일도 하지 않는다
-    ap.add_argument("--study", type=int, default=8, help="말을 들을 때 찾아서 배우는 관련 문장의 수 (0 = 끔)")
+    ap.add_argument("--study", type=int, default=8, help="말을 들을 때 떠올려 곱씹는 예전 대답의 수 (0 = 곱씹기를 끔)")
     ap.add_argument("--ponder", type=int, default=30, help="들은 말 하나를 곱씹는 횟수")
+    ap.add_argument("--breath", type=int, default=0,
+                    help="한 번에 내는 말의 길이(낱자 수). 0이면 스스로 정한다: 12에서 시작해 통하는 말을 할수록 길어진다")
     ap.add_argument("--echo", type=float, default=0.3, help="들은 말을 속으로 따라 하는 세기 (0 = 끔)")
     ap.add_argument("--no-agents", action="store_true", help="학습 보조 에이전트를 쓰지 않는다")
     ap.add_argument("--invent", action="store_true",
@@ -50,16 +57,24 @@ def main():
     ap.add_argument("--inventor-model", default=agents.MODEL, help="부품 발명에 쓰는 모델")
     ap.add_argument("--env", default="../Ina/.env", help="CLAUDE_API_KEY가 들어 있는 파일")
     ap.add_argument("--judge-model", default=agents.MODEL, help="반응 판단에 쓰는 모델")
+    ap.add_argument("--tutor-model", default=agents.MODEL, help="길잡이에 쓰는 모델")
+    ap.add_argument("--no-tutor", action="store_true", help="길잡이 에이전트를 쓰지 않는다 (예전의 비슷한 대화만 떠올려 배운다)")
+    ap.add_argument("--tutor-examples", action="store_true",
+                    help="통하는 대답이 없을 때 길잡이가 본보기 대답을 지어 준다 (기본은 가리기만 한다)")
     ap.add_argument("--architect-model", default=agents.MODEL, help="성장 설계에 쓰는 모델")
     a = ap.parse_args()
 
-    judge = architect = inventor = None
+    judge = architect = inventor = tutor = None
     if not a.no_agents:
         client, why = agents.connect(a.env)
         if client:
             judge = agents.ReactionJudge(client, a.judge_model)
             architect = agents.Architect(client, a.architect_model)
             print(f"학습 보조 에이전트: 감각({a.judge_model}), 성장 설계({a.architect_model})")
+            if not a.no_tutor:
+                tutor = agents.Tutor(client, a.tutor_model, examples=a.tutor_examples)
+                print(f"  길잡이({a.tutor_model}): 아이가 떠올린 대답 가운데 통하는 것을 짚어 줍니다. 통하는 것이 없으면 "
+                      + ("본보기를 지어 줍니다" if a.tutor_examples else "예전의 비슷한 대화를 떠올려 배웁니다"))
             if a.invent:
                 inventor = agents.Inventor(client, a.inventor_model)
                 print(f"  부품 발명({a.inventor_model}): 에이전트가 쓴 코드는 {a.home}/parts 폴더에 남습니다")
@@ -68,7 +83,7 @@ def main():
             print(f"학습 보조 에이전트 없이 켭니다: {why}")
 
     mind = Mind(a.home, a.library, judge=judge, architect=architect, inventor=inventor, echo=a.echo,
-                study=a.study, ponder=a.ponder)
+                study=a.study, ponder=a.ponder, tutor=tutor, read_batch=a.batch, breath=a.breath)
     print(f"장치: {mind.device}")
     if mind.born:
         print("새로 태어납니다.")
@@ -125,7 +140,7 @@ def main():
                 break
             if line == "/상태":
                 print(mind.status())
-                for ag in (judge, architect, inventor):
+                for ag in (judge, tutor, architect, inventor):
                     if ag:
                         print(f"  {ag.name}: {ag.status()}")
             elif line == "/저장":

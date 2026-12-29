@@ -48,6 +48,7 @@ class LifeConfig:
     trial_test: int = 32        #   시험에 쓰는 옛 묶음 수
     trial_cost: float = 0.002   #   가중치 1000개가 늘 때마다 깎는 점수 (비트)
     trial_margin: float = 0.003  #   이만큼도 나아지지 않으면 자라지 않는다 (비트)
+    trial_fresh: int = 0        #   최근에 새로 겪은 묶음을 이만큼 따로 두고 시험에 쓴다 (0 = 옛 기억으로만 시험)
     prune: bool = False         # 안 쓰는 노드를 지울 것인가
     prune_every: int = 50       #   정기 점검 몇 번마다 살펴보는가
     prune_age: int = 2000       #   켜진 지 이만큼 지난 노드만 본다
@@ -120,13 +121,15 @@ class Life:
         self.probe_seen = 0
         self.events = []            # 성장 기록
         self.trials = []            # 후보 시험 기록 (최근 것만)
+        self.fresh = []             # 최근에 새로 겪은 묶음 (복사본 시험용. 저장하지 않는다)
         self.suggested = []         # 바깥(설계 에이전트)에서 넣어 준 성장 후보. 다음 시험 때 함께 견준다
         self.last_demand = {}       # 마지막으로 잰 '요구'
 
     # ---- 배우기 ----
 
     def learn(self, tokens, weights=None, talk=False):
-        """새 낱자 목록(길이 batch*window+1)을 한 번 보고 배운다. 새 글에 대한 오차를 돌려준다.
+        """새 낱자 목록(길이 묶음 수*window+1)을 한 번 보고 배운다. 새 글에 대한 오차를 돌려준다.
+        묶음 수는 받은 길이에서 정해진다: 길게 주면 한 번에 그만큼 많이 겪는다 (읽기는 크게, 대화는 작게).
         tokens : 낱자 목록, 또는 이미 번호로 바꾼 목록(텐서)
         weights: 낱자마다 1(맞히도록 배움) 또는 0(보기만 함. 자기가 한 말). 없으면 전부 1.
         talk   : 대화에서 온 것인가. 대화는 양이 적어서 복습할 때 따로 챙긴다."""
@@ -136,18 +139,19 @@ class Life:
         self.brain.expand_vocab(len(self.vocab))
         w = (torch.ones(len(ids), device=self.device) if weights is None
              else torch.tensor(weights, dtype=torch.float, device=self.device))
-        n = c.batch * c.window
+        B = max(1, (len(ids) - 1) // c.window)                         # 이번에 겪는 새 묶음 수
+        n = B * c.window
         x_new = torch.stack([ids[i:i + c.window + 1] for i in range(0, n, c.window)])
-        w_new = w[1:n + 1].view(c.batch, c.window)
+        w_new = w[1:n + 1].view(B, c.window)
         has = w_new.sum(1) > 0                                          # 배울 것이 있는 묶음
         if not has.any():
             return None
-        x, xw, xv = x_new, w_new, torch.full((c.batch,), float("nan"), device=self.device)
+        x, xw, xv = x_new, w_new, torch.full((B,), float("nan"), device=self.device)
         if c.replay and self.mem_n:
-            rx, rw, rv = self._recall(c.replay)                         # 옛 경험을 섞음
+            rx, rw, rv = self._recall(max(c.replay, B // 4))            # 옛 경험을 섞음 (많이 겪을수록 복습도 많이)
             x, xw, xv = torch.cat([x_new, rx]), torch.cat([w_new, rw]), torch.cat([xv, rv])
         loss, total = self._loss(x, xw, xv)
-        new = loss[:c.batch][has].mean().item()
+        new = loss[:B][has].mean().item()
         full = w_new.sum().item() >= n / 2          # 새 낱자가 충분히 많을 때만 '평소'와 견준다
 
         # 평소보다 훨씬 틀렸다 = 새로운 종류의 경험. 고치기 전에 먼저 점검해서 옛것을 지킨다.
@@ -169,6 +173,8 @@ class Life:
         solid = (w_new.sum(1) >= c.window / 2).nonzero().squeeze(-1).tolist()
         if solid:
             self._remember_probe(x_new[self.rng.choice(solid)])
+            if c.trial_fresh:
+                self.fresh = (self.fresh + [x_new[i] for i in solid])[-c.trial_fresh:]
         self.step += 1
         if c.grow and self.step % c.check_every == 0 and self.ema is not None:
             self._check(x_new, surprised=False, scheduled=True)
@@ -338,6 +344,17 @@ class Life:
         tx, tw, _ = self._recall(c.trial_test)
         tw = tw.clamp(min=0)
         batches = [self._recall(c.batch + c.replay) for _ in range(c.trial_steps)]
+        if len(self.fresh) >= 4 * c.batch:
+            # 옛 기억은 이미 잘 맞혀서 무엇을 붙여도 차이가 나지 않는다. 최근에 새로 겪은 묶음을 둘로 갈라
+            # 한쪽으로 배우고 다른 쪽(배우지 않은 것)으로 견준다: 새것을 더 잘 배우게 하는 부품이 이긴다.
+            rows = torch.stack(self.fresh)[torch.randperm(len(self.fresh), device=self.device)]
+            held, seen = rows[:len(rows) // 4][:c.trial_test], rows[len(rows) // 4:]
+            tx, tw = torch.cat([tx, held]), torch.cat([tw, torch.ones(len(held), c.window, device=self.device)])
+            batches = []
+            for _ in range(c.trial_steps):
+                rx, rw, _ = self._recall(c.replay or c.batch)
+                new = seen[torch.randint(len(seen), (c.batch,), device=self.device)]
+                batches.append((torch.cat([new, rx]), torch.cat([torch.ones(c.batch, c.window, device=self.device), rw]), None))
         size0, runs = self.brain.cost(), []
         for a in [None] + cands:
             twin = copy.deepcopy(self.brain)
