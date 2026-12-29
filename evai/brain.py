@@ -428,8 +428,14 @@ class Brain(nn.Module):
             self.grow_head(block, step, far=far)
             return f"블록 {block}에 {'멀리 보는' if far else '가까이 보는'} 머리"
         if what == "블록":
-            self.grow_block(step, where=where)
-            return f"기본 블록 ({where})"
+            i = self.grow_block(step, where=where)
+            nodes = int(min(1024, max(self.cfg.nodes_start, action.get("nodes") or 0)))    # 처음부터 넉넉하게 켤 수도 있다
+            heads = int(min(8, max(self.cfg.heads_start, action.get("heads") or 0)))
+            if nodes > self.cfg.nodes_start:
+                self.grow_nodes(i, nodes - self.cfg.nodes_start, step)
+            for _ in range(heads - self.cfg.heads_start):
+                self.grow_head(i, step)
+            return f"기본 블록 ({where})" + (f" 노드 {nodes}개, 머리 {heads}개" if action.get("nodes") or action.get("heads") else "")
         if what == "이웃":
             kernel = int(min(9, max(2, action.get("kernel") or 3)))
             self.add_part("이웃", where, step, hidden=hidden, kernel=kernel)
@@ -464,6 +470,22 @@ class Brain(nn.Module):
                 block.mlp.grow(self.cfg.nodes_start, step, quiet)
                 return i
         return None
+
+    @torch.no_grad()
+    def remove_block(self, i):
+        """블록 하나를 끄고 빈자리로 되돌린다. (흐름에서 빼고, 안의 머리와 노드도 모두 끈다)"""
+        b = self.blocks[i]
+        self.order = [e for e in self.order if e != ("기본", i)]
+        b.alive, b.born = False, -1
+        b.mlp.w_out.zero_()
+        b.attn.o.zero_()
+        for part in (b.mlp, b.attn):
+            part.alive[:], part.born[:], part.use[:] = False, -1, 0.0
+
+    def block_cost(self, i):
+        """블록 하나에 켜져 있는 가중치의 수."""
+        b, W, D = self.blocks[i], self.cfg.width, self.cfg.head_dim
+        return int(b.mlp.alive.sum()) * (2 * W + 1) + int(b.attn.alive.sum()) * 4 * W * D
 
     def prune_node(self, block, node):
         self.blocks[block].mlp.prune(node)

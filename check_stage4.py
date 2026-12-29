@@ -225,6 +225,29 @@ rec.hear("크흐흫")
 check("떠올릴 것이 없으면 곱씹지 않음 (읽을 글로 대신하지 않음)",
       not rec.recent[-1]["떠올림"] and rec.recent[-1]["횟수"] == rec.ponder_max and not rec.ponder())
 
+print("== 붙여 두고 지켜보기 ==")
+lf = rec.life
+lf.cfg.settle, lf.cfg.trial_test = 100, 8
+probe = torch.stack([lf._recall(8)[0]])[0]
+e0, size0 = lf.brain.loss_rows(probe, len(lf.vocab)).mean().item(), lf.brain.size()
+ok = lf._attach("막힘")
+e1, size1 = lf.brain.loss_rows(probe, len(lf.vocab)).mean().item(), lf.brain.size()
+check("블록을 넉넉한 크기로 붙여 두되, 붙이는 순간 답은 바뀌지 않음",
+      ok and size1["블록"] == size0["블록"] + 1 and size1["노드"][-1] == 256 and size1["머리"][-1] == 2 and abs(e1 - e0) < 1e-4,
+      f"({size1}, 오차 {e0:.4f} -> {e1:.4f})")
+check("지켜보는 동안에는 또 붙이지 않음", not lf._attach("막힘"))
+kept = lf._settle()
+e2 = lf.brain.loss_rows(probe, len(lf.vocab)).mean().item()
+check("쓰이지 않는 블록은 지워서 원래대로 돌림", not kept and lf.brain.size() == size0 and abs(e2 - e0) < 1e-4 and lf.settling is None,
+      f"({lf.events[-1]['한 일']})")
+lf._attach("막힘")
+lf.cfg.settle_gain = -1.0
+check("쓰이는 블록은 남김", lf._settle() and lf.brain.size()["블록"] == size0["블록"] + 1, f"({lf.events[-1]['한 일']})")
+path = os.path.join(home, "settle.pt")
+lf._attach("막힘")
+lf.save(path)
+check("지켜보는 중인 것도 저장되고 되살아남", Life.load(path, lf.device).settling == lf.settling)
+
 print("== 말동무 ==")
 
 

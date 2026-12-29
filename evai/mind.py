@@ -38,6 +38,7 @@ def living_config():
                       novelty_sigma=4.0,        # 글마다 오차가 출렁이는 것을 '새로움'으로 착각하지 않는다
                       grow_max=64,              # 한 번에 노드 64개까지만
                       trial=True,               # 자랄 때 후보들을 복사본으로 시험해 보고 고른다
+                      settle=3000,              # 뽑힌 것이 없으면 블록을 붙여 두고, 3000번 배운 뒤에 남길지 정한다
                       prune=True,               # 오래 쓰이지 않은 노드는 지워서 빈자리로 돌린다
                       nodes_limit=200000,       # 켜진 노드 전체의 상한 (약 2600만 가중치)
                       memory_max=200000)        # 기억하는 묶음 20만 개 (약 1300만 낱자, 40MB)
@@ -101,7 +102,7 @@ class Mind:
             self.life = Life(cfg or living_config(), brain_cfg or BrainConfig(), self.device, seed)
         else:
             self.life = Life.load(self._path("state.pt"), self.device)
-            for key in ("trial", "prune"):                      # 예전에 태어난 아이에게도 새 기능을 켜 준다
+            for key in ("trial", "prune", "settle"):                      # 예전에 태어난 아이에게도 새 기능을 켜 준다
                 if key not in self.life.saved_settings:
                     setattr(self.life.cfg, key, getattr(living_config(), key))
             if os.path.exists(self._path("mind.json")):         # 없으면 흐름만 새로 시작한다

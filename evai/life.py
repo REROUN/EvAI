@@ -49,6 +49,14 @@ class LifeConfig:
     trial_cost: float = 0.002   #   가중치 1000개가 늘 때마다 깎는 점수 (비트)
     trial_margin: float = 0.003  #   이만큼도 나아지지 않으면 자라지 않는다 (비트)
     trial_fresh: int = 0        #   최근에 새로 겪은 묶음을 이만큼 따로 두고 시험에 쓴다 (0 = 옛 기억으로만 시험)
+    # 붙여 두고 지켜보기: 블록은 붙인 직후에는 효과가 없고 수천 번 배운 뒤에야 드러난다. 그래서 짧은 시험으로 고르지 않고,
+    # 막혔는데 시험에서 뽑힌 것이 없으면 블록을 일단 붙여 두고, settle번 배운 뒤에 그 블록이 쓰이고 있는지 보고 남기거나 지운다.
+    settle: int = 0             # 붙인 블록을 지켜보는 횟수 (0 = 이 방식을 쓰지 않음)
+    settle_nodes: int = 256     #   붙일 때 켜는 노드 수 (작게 태어난 블록은 제 몫을 못 한다)
+    settle_heads: int = 2       #   붙일 때 켜는 머리 수
+    settle_gain: float = 0.02   #   그 블록을 빼 봤을 때 오차가 이만큼 + 크기의 비용보다 더 올라야 남긴다 (비트)
+    settle_cost: float = 0.0005  #   가중치 1000개마다의 비용 (비트)
+    blocks_limit: int = 12      #   블록 수의 상한. 하드웨어를 지키는 안전장치
     prune: bool = False         # 안 쓰는 노드를 지울 것인가
     prune_every: int = 50       #   정기 점검 몇 번마다 살펴보는가
     prune_age: int = 2000       #   켜진 지 이만큼 지난 노드만 본다
@@ -122,6 +130,7 @@ class Life:
         self.events = []            # 성장 기록
         self.trials = []            # 후보 시험 기록 (최근 것만)
         self.fresh = []             # 최근에 새로 겪은 묶음 (복사본 시험용. 저장하지 않는다)
+        self.settling = None        # 붙여 두고 지켜보는 블록: {"step", "until", "block"}
         self.suggested = []         # 바깥(설계 에이전트)에서 넣어 준 성장 후보. 다음 시험 때 함께 견준다
         self.last_demand = {}       # 마지막으로 잰 '요구'
 
@@ -289,6 +298,8 @@ class Life:
                      for i in alive},
         })
         apply_protection(sig["단위"], decision["protect_k"])
+        if self.settling and scheduled and self.step >= self.settling["until"]:
+            self._settle()
         if decision["grow"]:
             self._grow(decision["grow"], decision["why"])
         if self.cfg.prune and scheduled and (self.step // self.cfg.check_every) % self.cfg.prune_every == 0:
@@ -329,12 +340,57 @@ class Life:
         else:
             chosen = cands[0]
         did = self.brain.apply(chosen, self.step) if chosen else None
+        if not did and self._attach(why):                       # 뽑힌 것이 없다: 블록을 일단 붙여 두고 지켜본다
+            return
         if did:
             for p in self.probe:
                 p[2] = None                                     # 잊음의 기준을 지금으로 다시 잡음
         self.events.append({"step": self.step, "why": why, "what": chosen["what"] if did else "없음",
                             "block": chosen.get("block") if did else None, "한 일": did or "자라지 않음",
                             **{k: v for k, v in self.brain.size().items()}})
+
+    def _attach(self, why):
+        """블록 하나를 넉넉한 크기로 붙여 두고 지켜보기 시작한다. 붙였으면 True.
+        켜는 순간에는 답이 바뀌지 않는다 (출력 쪽 가중치가 0에서 시작한다)."""
+        c, size = self.cfg, self.brain.size()
+        if not c.settle or self.settling or size["블록"] >= c.blocks_limit:
+            return False
+        if c.nodes_limit and sum(size["노드"]) + c.settle_nodes > c.nodes_limit:
+            return False
+        before = {i for i, b in enumerate(self.brain.blocks) if b.alive}
+        did = self.brain.apply({"what": "블록", "nodes": c.settle_nodes, "heads": c.settle_heads}, self.step)
+        block = ({i for i, b in enumerate(self.brain.blocks) if b.alive} - before).pop()
+        self.settling = {"step": self.step, "until": self.step + c.settle, "block": block}
+        for p in self.probe:
+            p[2] = None
+        self.events.append({"step": self.step, "why": why, "what": "블록", "block": block,
+                            "한 일": f"{did} 붙여 둠 ({c.settle}번 배운 뒤에 남길지 정함)", **self.brain.size()})
+        return True
+
+    @torch.no_grad()
+    def _settle(self):
+        """지켜보던 블록을 남길지 정한다: 그 블록을 흐름에서 빼 보고, 겪은 글의 오차가 충분히 오르면(쓰이고 있으면) 남긴다.
+        오르지 않으면 그 블록은 일을 하지 않는 것이므로 지워서 빈자리로 돌린다."""
+        c, n, block = self.cfg, len(self.vocab), self.settling["block"]
+        tx, tw, _ = self._recall(c.trial_test * 2)
+        tw = tw.clamp(min=0)
+        with_it = self.brain.loss_rows(tx, n, tw).mean().item()
+        order = self.brain.order
+        self.brain.order = [e for e in order if e != ("기본", block)]
+        without = self.brain.loss_rows(tx, n, tw).mean().item()
+        self.brain.order = order
+        added = self.brain.block_cost(block)
+        rise, need = without - with_it, c.settle_gain + c.settle_cost * added / 1000
+        keep = rise > need
+        if not keep:
+            self.brain.remove_block(block)
+            for p in self.probe:
+                p[2] = None
+        self.events.append({"step": self.step, "why": "지켜봄", "what": "블록 남김" if keep else "블록 지움", "block": block,
+                            "한 일": f"블록 {block}을 빼 보니 오차가 {rise:+.3f} (남기는 기준 {need:.3f}): "
+                                    + ("쓰이고 있어 남김" if keep else "쓰이지 않아 지움"), **self.brain.size()})
+        self.settling = None
+        return keep
 
     def _trial(self, cands):
         """복사본 시험: 뇌를 복사해 후보를 하나씩 붙이고, 같은 옛 경험으로 잠깐 배워 본 뒤,
@@ -433,7 +489,7 @@ class Life:
             "cfg": asdict(self.cfg), "brain_cfg": asdict(self.brain.cfg),
             "brain": self.brain.state_dict(),
             "blocks": [(b.alive, b.born) for b in self.brain.blocks],
-            "order": self.brain.order, "extras": self.brain.extra_specs, "trials": self.trials,
+            "settling": self.settling, "order": self.brain.order, "extras": self.brain.extra_specs, "trials": self.trials,
             "vocab": (self.vocab.tokens, self.vocab.born, self.vocab.seen),
             "opt": self.opt.dump(),
             "controller": {k: v for k, v in vars(self.controller).items() if k != "cfg"},
@@ -462,6 +518,7 @@ class Life:
             [("기본", i) for i, b in enumerate(brain.blocks) if b.alive]
         brain.load_state_dict(d["brain"], strict=False)         # 예전 저장에는 느낌 예측 머리가 없다
         life.trials = d.get("trials", [])
+        life.settling = d.get("settling")
         v = life.vocab
         v.tokens, v.born, v.seen = d["vocab"]
         v.index = {t: i for i, t in enumerate(v.tokens)}
