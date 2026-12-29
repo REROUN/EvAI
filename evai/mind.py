@@ -65,6 +65,10 @@ class Mind:
         # 떠올리기: 통하는 대답을 못 떠올렸으면, 예전에 비슷한 말을 들었을 때 자기가 한 대답과 그때 받은 느낌을 떠올려
         # 칭찬받은 대답은 더 하도록, 꾸중 들은 대답은 덜 하도록 배운다. (읽을 글에서 찾는 것은 library_study를 켤 때만)
         self.episodes = []                      # 겪은 대화: {"물음", "대답", "느낌"}
+        self.name = "로운"                      # 아이의 이름 (이로운)
+        self.practice = {}                      # 말동무와 한 연습: 시킨 말 -> 맞혔는지의 기록 (최근 30번, True/False)
+        self.asked = None                       # 말동무가 방금 시킨 말 (아이의 대답을 가릴 때까지)
+        self.chatting = 0                       # 말동무의 답을 기다리기 시작한 때 (0 = 기다리지 않음)
         self.library_study = library_study
         self.recent = []                        # 곱씹을 거리: 최근에 들은 말 [{"앞", "들음", "글", "횟수"}]
         self.index = None                       # 읽을 글에서 뽑은 짧은 문장들과 찾아보기 표
@@ -110,6 +114,8 @@ class Mind:
                 self.inventions, self.invented_at = d.get("inventions", []), d.get("invented_at", 0)
                 self.fluent = d.get("fluent", [])
                 self.episodes = d.get("episodes", [])
+                self.name = d.get("name", self.name)
+                self.practice = d.get("practice", {})
             if not self.episodes:
                 self.episodes = self._episodes_from_log()
                 for inv in self.inventions:                     # 아직 붙지 않은 발명도 부품 목록에 다시 올린다
@@ -162,7 +168,8 @@ class Mind:
 
     # ---- 듣기와 말하기 ----
 
-    def hear(self, text):
+    def hear(self, text, who=None):
+        """말을 듣는다. who: 양육자가 직접 한 말이 아니면 누가 전했는지 (예: "말동무")."""
         with self.lock:
             ahead = self._context()[-self.life.cfg.window:]
             n = self._feed(USER, text + "\n", 1.0)
@@ -173,7 +180,9 @@ class Mind:
                 me = self.life.vocab.index[ME]
                 row, w = self._row(ahead + [me] + heard[1:], [0.0] * (len(ahead) + 1) + [self.echo] * n)
                 self.life.reflect([row], [w], [float("nan")])
-            self._log({"종류": "들음", "글": text})
+            self._log({"종류": "들음", "글": text, **({"누가": who} if who else {})})
+            if not who:
+                self.asked = None                               # 양육자가 직접 끼어들면 말동무의 연습은 거기서 끊긴다
             if self.study:
                 item = {"앞": ahead, "들음": heard, "글": text, "횟수": 0}
                 self.recent = (self.recent + [item])[-4:]
@@ -261,6 +270,66 @@ class Mind:
         self.life.reflect([r for r, _ in rows], [w for _, w in rows], [float("nan")] * len(rows))
         item["횟수"] += 1
         return found
+
+    def phrases(self, limit=80):
+        """양육자가 지금까지 직접 한 말들과 그 횟수. 자주 한 말과 최근에 한 말을 합쳐 limit개까지. (말동무가 전한 말은 뺀다)"""
+        path, count, order = self._path("experience.jsonl"), {}, []
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    t = (e.get("글") or "").strip()
+                    if e.get("종류") == "들음" and not e.get("누가") and 1 <= len(t) <= 30 and re.search(r"[가-힣]", t):
+                        count[t] = count.get(t, 0) + 1
+                        if t in order:
+                            order.remove(t)
+                        order.append(t)
+        extra = self._path("phrases.txt")                       # 양육자가 따로 적어 둔 말 (한 줄에 하나)
+        if os.path.exists(extra):
+            with open(extra, encoding="utf-8-sig") as f:
+                for t in (ln.strip() for ln in f):
+                    if 1 <= len(t) <= 30 and re.search(r"[가-힣]", t) and t not in count:
+                        count[t] = 0
+                        order.append(t)
+        often = sorted(count, key=lambda t: -count[t])[:limit * 3 // 4]
+        late = [t for t in reversed(order) if t not in often][:limit - len(often)]
+        return [(t, count[t]) for t in often + late]
+
+    def converse(self, companion, show=None):
+        """말동무에게 차례를 넘긴다: 아이의 직전 대답을 가려 칭찬이나 경고를 고르고, 다음에 시킬 말을 골라 들려준다.
+        그러면 아이가 대답한다. 답은 나중에 온다. show(들려준 말, 아이의 대답, 까닭)로 알려 준다. 시작했으면 True."""
+        if (self.chatting and time.time() - self.chatting < 120) or not companion.ready():   # 답이 2분 넘게 없으면 다시 부른다
+            return False
+        book = self.phrases()
+        if len(book) < 5:                                       # 양육자가 한 말이 너무 적으면 고를 것이 없다
+            return False
+        self.chatting = time.time()
+        mark = {True: "맞음", False: "틀림"}
+        record = [(q, sum(r), len(r), [mark[x] for x in r[-5:]]) for q, r in self.practice.items()]
+        asked = self.asked
+
+        def said(pick):
+            try:
+                if pick:
+                    verdict = pick["verdict"] if asked and self.asked == asked else "none"
+                    if verdict != "none":                       # 방금 시킨 말에 대한 대답을 가린 결과를 연습 기록에 남긴다
+                        self.practice[asked] = (self.practice.get(asked, []) + [verdict == "right"])[-30:]
+                    text = " ".join(book[i][0] for i in pick["say"])
+                    self._log({"종류": "말동무", "시켰던 말": asked, "가린 결과": {"right": "맞음", "wrong": "틀림"}.get(verdict, "없음"),
+                               "들려준 말": text, "까닭": pick["note"]})
+                    self.hear(text, who="말동무")
+                    self.asked = book[pick["ask"]][0]
+                    answer = self.speak()
+                    if show:
+                        show(text, answer, {"right": "[맞음] ", "wrong": "[틀림] "}.get(verdict, "") + pick["note"])
+            finally:
+                self.chatting = 0
+
+        companion.choose(list(self.turns), book, record, said)
+        return True
 
     def recall(self, text, k=None):
         """예전에 비슷한 말을 들었을 때의 대화를 떠올린다. [(그때 내 대답, 배우는 세기)]를 돌려준다.
@@ -647,6 +716,7 @@ class Mind:
                            "places": self.places, "count": self.count,
                            "agree": self.agree, "judged": self.judged, "turns": self.turns,
                            "inventions": self.inventions, "invented_at": self.invented_at, "fluent": self.fluent,
-                           "episodes": self.episodes}, f)
+                           "episodes": self.episodes, "name": self.name,
+                           "practice": self.practice}, f)
             os.replace(self._path("state.tmp"), self._path("state.pt"))
             os.replace(self._path("mind.tmp"), self._path("mind.json"))

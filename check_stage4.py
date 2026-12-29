@@ -6,7 +6,7 @@ import tempfile
 
 import torch
 
-from evai.agents import RuleJudge, RuleTutor, _clean_lesson, _clean_plan, _clean_score
+from evai.agents import RuleJudge, RuleTutor, _clean_lesson, _clean_pick, _clean_plan, _clean_score
 from evai.brain import Brain, BrainConfig
 from evai.life import Life, LifeConfig
 from evai.mind import Mind
@@ -224,6 +224,51 @@ check("떠올린 대화로 배움: 칭찬받았던 대답은 할 가능성이 �
 rec.hear("크흐흫")
 check("떠올릴 것이 없으면 곱씹지 않음 (읽을 글로 대신하지 않음)",
       not rec.recent[-1]["떠올림"] and rec.recent[-1]["횟수"] == rec.ponder_max and not rec.ponder())
+
+print("== 말동무 ==")
+
+
+class PickFirst:
+    """시험용 말동무: 목록의 첫째 말(가장 자주 한 말)을 고른다."""
+    asked = None
+
+    def ready(self):
+        return True
+
+    verdict = "none"
+
+    def choose(self, history, phrases, practice, done):
+        PickFirst.asked, PickFirst.record = phrases, practice
+        done(_clean_pick({"verdict": self.verdict, "react": -1, "ask": 0, "note": "시험"}, len(phrases)))
+
+
+for _ in range(3):
+    rec.hear("아빠 해봐")
+for t in ["엄마 해봐", "밥 먹자", "안녕", "잘했어"]:
+    rec.hear(t)
+book = rec.phrases()
+check("양육자가 직접 한 말을 자주 한 순서로 모음", book[0] == ("아빠 해봐", 4) and ("크흐흫", 1) in book, f"({book[:3]})")
+heard = []
+ok = rec.converse(PickFirst(), lambda text, answer, note: heard.append((text, answer)))
+last = [json.loads(ln) for ln in open(os.path.join(home, "life", "experience.jsonl"), encoding="utf-8") if '"들음"' in ln][-1]
+check("말동무는 양육자가 한 말 가운데서 골라 들려주고 아이가 대답함",
+      ok and heard and heard[0][0] == "아빠 해봐" and last.get("누가") == "말동무" and not rec.chatting, f"({heard})")
+check("말동무가 전한 말은 양육자의 말 목록에 다시 세지 않음", dict(rec.phrases())["아빠 해봐"] == 4)
+PickFirst.verdict = "right"
+rec.converse(PickFirst(), None)
+PickFirst.verdict = "wrong"
+rec.converse(PickFirst(), None)
+check("말동무가 가린 결과가 그 물음의 연습 기록에 쌓임", rec.practice == {"아빠 해봐": [True, False]}, f"({rec.practice})")
+rec.converse(PickFirst(), None)
+check("연습 기록을 말동무에게 보여 줌", PickFirst.record == [("아빠 해봐", 1, 2, ["맞음", "틀림"])], f"({PickFirst.record})")
+rec.hear("엄마 해봐")
+rec.converse(PickFirst(), None)
+check("양육자가 끼어든 뒤의 대답은 연습 기록에 넣지 않음", len(rec.practice["아빠 해봐"]) == 3)
+check("말동무의 답 다듬기: 반응 + 시킬 말, 번호가 범위 밖이면 버림",
+      _clean_pick({"verdict": "wrong", "react": 2, "ask": 0, "note": ""}, 5)["say"] == [2, 0]
+      and _clean_pick({"verdict": "none", "react": 2, "ask": 0, "note": ""}, 5)["say"] == [0]
+      and _clean_pick({"verdict": "right", "react": 99, "ask": 1, "note": ""}, 5)["say"] == [1]
+      and _clean_pick({"verdict": "right", "react": 1, "ask": 99, "note": ""}, 5) is None)
 
 print("== 길잡이 ==")
 lessons = iter([{"ok": [], "answers": [], "note": "없음"}, None])

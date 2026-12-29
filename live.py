@@ -15,6 +15,8 @@
     길잡이           : 말을 들으면 아이가 대답을 여러 개 속으로 떠올린다. 길잡이가 그 가운데 통하는 것을 짚어 주면
                      아이는 그것을 곱씹어 배운다. 하나도 없으면 예전의 비슷한 대화에서 자기가 한 대답과 그때 받은 느낌을 떠올려 배운다.
                      아이가 스스로 통하는 대답을 내는 비율이 높아지면 뺀다.
+    말동무           : (--companion 초 로 켤 때만) 양육자가 그만큼 말이 없으면 대화를 이어 간다. 말을 지어내지 않고
+                     양육자가 지금까지 실제로 한 말 가운데서 골라 들려준다.
     성장 설계        : 자랄 때 시험해 볼 부품 후보를 제안한다
     부품 발명        : (--invent로 켤 때만) 지금 없는 새로운 종류의 부품을 코드로 써 온다. 코드 검사와
                      격리 시험을 통과한 것만 후보가 되고, 복사본 시험에서 이겨야 붙는다.
@@ -48,6 +50,10 @@ def main():
     ap.add_argument("--no-read", action="store_true", help=argparse.SUPPRESS)      # 예전 옵션. 이제 기본이라 아무 일도 하지 않는다
     ap.add_argument("--study", type=int, default=8, help="말을 들을 때 떠올려 곱씹는 예전 대답의 수 (0 = 곱씹기를 끔)")
     ap.add_argument("--ponder", type=int, default=30, help="들은 말 하나를 곱씹는 횟수")
+    ap.add_argument("--name", default=None, help="아이의 이름 (한 번 정하면 저장된다)")
+    ap.add_argument("--companion", type=float, default=0,
+                    help="말동무 에이전트: 이 시간(초) 동안 말이 없으면 양육자가 했던 말 가운데서 골라 대화를 이어 간다 (0 = 끔)")
+    ap.add_argument("--companion-model", default=agents.MODEL, help="말동무에 쓰는 모델")
     ap.add_argument("--breath", type=int, default=0,
                     help="한 번에 내는 말의 길이(낱자 수). 0이면 스스로 정한다: 12에서 시작해 통하는 말을 할수록 길어진다")
     ap.add_argument("--echo", type=float, default=0.3, help="들은 말을 속으로 따라 하는 세기 (0 = 끔)")
@@ -64,7 +70,7 @@ def main():
     ap.add_argument("--architect-model", default=agents.MODEL, help="성장 설계에 쓰는 모델")
     a = ap.parse_args()
 
-    judge = architect = inventor = tutor = None
+    judge = architect = inventor = tutor = companion = None
     if not a.no_agents:
         client, why = agents.connect(a.env)
         if client:
@@ -75,6 +81,9 @@ def main():
                 tutor = agents.Tutor(client, a.tutor_model, examples=a.tutor_examples)
                 print(f"  길잡이({a.tutor_model}): 아이가 떠올린 대답 가운데 통하는 것을 짚어 줍니다. 통하는 것이 없으면 "
                       + ("본보기를 지어 줍니다" if a.tutor_examples else "예전의 비슷한 대화를 떠올려 배웁니다"))
+            if a.companion:
+                companion = agents.Companion(client, a.companion_model)
+                print(f"  말동무({a.companion_model}): {a.companion:g}초 동안 말이 없으면 양육자가 했던 말 가운데서 골라 대화를 이어 갑니다")
             if a.invent:
                 inventor = agents.Inventor(client, a.inventor_model)
                 print(f"  부품 발명({a.inventor_model}): 에이전트가 쓴 코드는 {a.home}/parts 폴더에 남습니다")
@@ -84,7 +93,9 @@ def main():
 
     mind = Mind(a.home, a.library, judge=judge, architect=architect, inventor=inventor, echo=a.echo,
                 study=a.study, ponder=a.ponder, tutor=tutor, read_batch=a.batch, breath=a.breath)
-    print(f"장치: {mind.device}")
+    if a.name:
+        mind.name = a.name
+    print(f"장치: {mind.device} | 이름: {mind.name}")
     if mind.born:
         print("새로 태어납니다.")
         if not mind.books():
@@ -107,6 +118,11 @@ def main():
     print("말을 걸어 보세요. (/상태, /혼잣말, /저장, /끝)\n")
 
     stop = threading.Event()
+    quiet = [time.time()]                               # 마지막으로 말이 오간 때
+
+    def shown(text, answer, note):
+        quiet[0] = time.time()
+        print(f"\n말동무> {text}\n{mind.name}> {answer or '(아무 말도 못 함)'}\n나> ", end="", flush=True)
 
     def background():
         saved = time.time()
@@ -115,6 +131,9 @@ def main():
                 busy = mind.ponder()                    # 최근에 들은 말을 곱씹는다
                 if a.read:
                     busy = bool(mind.read()) or busy
+                if companion and time.time() - quiet[0] >= a.companion:
+                    quiet[0] = time.time()
+                    mind.converse(companion, shown)     # 양육자가 말이 없으면 말동무가 이어 간다
                 if not busy:
                     stop.wait(0.5)
                 if time.time() - saved > 300:
@@ -140,7 +159,7 @@ def main():
                 break
             if line == "/상태":
                 print(mind.status())
-                for ag in (judge, tutor, architect, inventor):
+                for ag in (judge, tutor, companion, architect, inventor):
                     if ag:
                         print(f"  {ag.name}: {ag.status()}")
             elif line == "/저장":
@@ -151,8 +170,10 @@ def main():
             elif line.startswith("/"):
                 print("명령: /상태, /혼잣말, /저장, /끝")
             else:
+                quiet[0] = time.time()
                 mind.hear(line)
-                print("아이> " + (mind.speak() or "(아무 말도 못 함)"))
+                print(f"{mind.name}> " + (mind.speak() or "(아무 말도 못 함)"))
+                quiet[0] = time.time()
     except KeyboardInterrupt:
         pass
     stop.set()
