@@ -56,7 +56,7 @@ class LifeConfig:
     settle_heads: int = 2       #   붙일 때 켜는 머리 수
     settle_gain: float = 0.02   #   그 블록을 빼 봤을 때 오차가 이만큼 + 크기의 비용보다 더 올라야 남긴다 (비트)
     settle_cost: float = 0.0005  #   가중치 1000개마다의 비용 (비트)
-    blocks_limit: int = 12      #   블록 수의 상한. 하드웨어를 지키는 안전장치
+    blocks_limit: int = 0       #   블록 수의 상한 (0 = 없음. 크기는 nodes_limit이 지킨다)
     prune: bool = False         # 안 쓰는 노드를 지울 것인가
     prune_every: int = 50       #   정기 점검 몇 번마다 살펴보는가
     prune_age: int = 2000       #   켜진 지 이만큼 지난 노드만 본다
@@ -130,7 +130,10 @@ class Life:
         self.events = []            # 성장 기록
         self.trials = []            # 후보 시험 기록 (최근 것만)
         self.fresh = []             # 최근에 새로 겪은 묶음 (복사본 시험용. 저장하지 않는다)
-        self.settling = None        # 붙여 두고 지켜보는 블록: {"step", "until", "block"}
+        self.settling = None        # 붙여 두고 지켜보는 블록: {"step", "until", "block", "꼴"}
+        self.wire_log = []          # 이어 본 꼴과 그 결과: {"꼴", "까닭", "깊이", "남김", "누가"}
+        self.wire_hint = None       # 설계 에이전트가 권한 꼴: {"shape", "read": [읽을 곳], "까닭"}
+        self.rejected = []          # 최근에 지워진 블록이 이어져 있던 꼴 (다음에는 다른 꼴로 이어 본다)
         self.suggested = []         # 바깥(설계 에이전트)에서 넣어 준 성장 후보. 다음 시험 때 함께 견준다
         self.last_demand = {}       # 마지막으로 잰 '요구'
 
@@ -353,19 +356,66 @@ class Life:
         """블록 하나를 넉넉한 크기로 붙여 두고 지켜보기 시작한다. 붙였으면 True.
         켜는 순간에는 답이 바뀌지 않는다 (출력 쪽 가중치가 0에서 시작한다)."""
         c, size = self.cfg, self.brain.size()
-        if not c.settle or self.settling or size["블록"] >= c.blocks_limit:
+        if not c.settle or self.settling or (c.blocks_limit and size["블록"] >= c.blocks_limit):
             return False
         if c.nodes_limit and sum(size["노드"]) + c.settle_nodes > c.nodes_limit:
             return False
         before = {i for i, b in enumerate(self.brain.blocks) if b.alive}
-        did = self.brain.apply({"what": "블록", "nodes": c.settle_nodes, "heads": c.settle_heads}, self.step)
+        depth = self._depth()
+        shape, wiring, who = self._wiring(why)
+        did = self.brain.apply({"what": "블록", "nodes": c.settle_nodes, "heads": c.settle_heads, **wiring}, self.step)
         block = ({i for i, b in enumerate(self.brain.blocks) if b.alive} - before).pop()
-        self.settling = {"step": self.step, "until": self.step + c.settle, "block": block}
+        did = f"{did}, {shape} ({who} 고름) [{self.brain.flow()}]"
+        self.settling = {"step": self.step, "until": self.step + c.settle, "block": block, "꼴": shape,
+                         "누가": who, "까닭": why, "깊이": depth}
         for p in self.probe:
             p[2] = None
         self.events.append({"step": self.step, "why": why, "what": "블록", "block": block,
                             "한 일": f"{did} 붙여 둠 ({c.settle}번 배운 뒤에 남길지 정함)", **self.brain.size()})
         return True
+
+    SHAPES = ["뒤에 이음", "가운데 끼움", "갈래", "건너뛰어 읽음", "여러 곳을 모아 읽음"]
+
+    def wire_share(self):
+        """이을 꼴을 스스로 고르는 몫 (0~1). 꼴마다 남았는지 지워졌는지의 경험이 쌓일수록 커진다 (20번이면 전부)."""
+        return min(1.0, len(self.wire_log) / 20)
+
+    def _depth(self):
+        n = self.brain.size()["블록"]
+        return "얕음" if n <= 3 else "중간" if n <= 6 else "깊음"
+
+    def _wiring(self, why=None):
+        """새 블록을 어디에 두고 어디를 읽게 할지 고른다. 돌려주는 것: (꼴, 뇌에 넘길 자리와 읽을 곳, 누가 골랐나)
+        처음에는 설계 에이전트가 권한 꼴을 따르고, 경험이 쌓일수록 스스로 고른다 (wire_share).
+        스스로 고를 때: 지금과 같은 때(자라는 까닭, 깊이)에 그 꼴이 남았던 비율이 높을수록 자주 고르되,
+        덜 해 본 꼴도 가끔 고른다 (꼴마다 '남을 가능성'을 경험에 맞춰 뽑아 가장 높은 것을 고름)."""
+        order, rng = self.brain.order, self.rng
+        shapes = self.SHAPES if len(order) >= 2 else self.SHAPES[:1]
+        hint, self.wire_hint = self.wire_hint, None
+        if hint and hint.get("shape") in shapes and rng.random() >= self.wire_share():
+            shape, who, picks = hint["shape"], "에이전트", [s for s in hint.get("read", []) if s == "입력" or s in order]
+        else:
+            who, picks, depth, best = "스스로", [], self._depth(), -1.0
+            for s in [s for s in shapes if s not in self.rejected[-1:]] or shapes:
+                same = [e["남김"] for e in self.wire_log if e["꼴"] == s]
+                here = [e["남김"] for e in self.wire_log if e["꼴"] == s and e["까닭"] == why and e["깊이"] == depth]
+                kept, gone = sum(here) + 0.5 * sum(same), len(here) - sum(here) + 0.5 * (len(same) - sum(same))
+                draw = rng.betavariate(1 + kept, 1 + gone)
+                if draw > best:
+                    shape, best = s, draw
+        if shape == "가운데 끼움":                               # picks[0]: 그 부품 바로 뒤에 끼운다
+            at = order.index(picks[0]) + 1 if picks and picks[0] in order[:-1] else rng.randrange(1, len(order))
+            return shape, {"at": at}, who
+        if shape == "갈래":                                     # 어떤 부품(picks[0])과 같은 것을 읽고, 그 부품 바로 뒤에서 합쳐진다
+            p = order.index(picks[0]) if picks and picks[0] in order else rng.randrange(len(order))
+            return shape, {"at": p + 1, "src": [order[p - 1] if p else "입력"]}, who
+        if shape == "건너뛰어 읽음":                             # 훨씬 앞의 메모지를 읽고, 맨 뒤에서 합쳐진다
+            far = ["입력"] + order[:-1]
+            return shape, {"src": [picks[0] if picks and picks[0] in far else rng.choice(far)]}, who
+        if shape == "여러 곳을 모아 읽음":                       # 서로 다른 깊이의 메모지 둘을 함께 읽는다
+            two = list(dict.fromkeys(picks))[:2]
+            return shape, {"src": two if len(two) == 2 else rng.sample(["입력"] + order, 2)}, who
+        return shape, {}, who
 
     @torch.no_grad()
     def _settle(self):
@@ -382,7 +432,17 @@ class Life:
         added = self.brain.block_cost(block)
         rise, need = without - with_it, c.settle_gain + c.settle_cost * added / 1000
         keep = rise > need
+        if not keep and rise > need / 4 and not self.settling.get("연장"):     # 쓰이기 시작했지만 아직 모자라다: 한 번 더 지켜본다
+            self.settling.update({"until": self.step + c.settle, "연장": True})
+            self.events.append({"step": self.step, "why": "지켜봄", "what": "더 지켜봄", "block": block,
+                                "한 일": f"블록 {block}을 빼 보니 오차가 {rise:+.3f} (남기는 기준 {need:.3f}): 쓰이기 시작해 {c.settle}번 더 지켜봄",
+                                **self.brain.size()})
+            return None
+        st = self.settling                                      # 이 꼴이 이런 때에 남았는지를 경험으로 남긴다
+        self.wire_log = (self.wire_log + [{"꼴": st.get("꼴", "뒤에 이음"), "까닭": st.get("까닭"), "깊이": st.get("깊이"),
+                                           "남김": bool(keep), "누가": st.get("누가", "스스로")}])[-200:]
         if not keep:
+            self.rejected = (self.rejected + [self.settling.get("꼴", "뒤에 이음")])[-3:]
             self.brain.remove_block(block)
             for p in self.probe:
                 p[2] = None
@@ -489,7 +549,7 @@ class Life:
             "cfg": asdict(self.cfg), "brain_cfg": asdict(self.brain.cfg),
             "brain": self.brain.state_dict(),
             "blocks": [(b.alive, b.born) for b in self.brain.blocks],
-            "settling": self.settling, "order": self.brain.order, "extras": self.brain.extra_specs, "trials": self.trials,
+            "settling": self.settling, "rejected": self.rejected, "wire_log": self.wire_log, "wires": self.brain.wires, "order": self.brain.order, "extras": self.brain.extra_specs, "trials": self.trials,
             "vocab": (self.vocab.tokens, self.vocab.born, self.vocab.seen),
             "opt": self.opt.dump(),
             "controller": {k: v for k, v in vars(self.controller).items() if k != "cfg"},
@@ -518,7 +578,8 @@ class Life:
             [("기본", i) for i, b in enumerate(brain.blocks) if b.alive]
         brain.load_state_dict(d["brain"], strict=False)         # 예전 저장에는 느낌 예측 머리가 없다
         life.trials = d.get("trials", [])
-        life.settling = d.get("settling")
+        life.settling, life.rejected = d.get("settling"), d.get("rejected", [])
+        brain.wires, life.wire_log = d.get("wires", {}), d.get("wire_log", [])
         v = life.vocab
         v.tokens, v.born, v.seen = d["vocab"]
         v.index = {t: i for i, t in enumerate(v.tokens)}

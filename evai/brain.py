@@ -259,6 +259,10 @@ class Brain(nn.Module):
         self.extras = nn.ModuleList()       # 기본 블록 말고 다른 종류의 부품들 (이웃 묶기, 여러 범위 모으기)
         self.extra_specs = []               #   각 부품을 다시 만들 때 필요한 정보
         self.order = []                     # 메모지가 지나가는 순서: ("기본", 블록 번호) 또는 ("부품", 부품 번호)
+        # 얽힌 연결: 부품 -> 그 부품이 읽는 곳들. 적혀 있지 않은 부품은 바로 앞까지의 메모지를 읽는다(한 줄로 이어짐).
+        # 읽는 곳은 "입력"(낱자 메모지) 또는 다른 부품(그 부품까지 지난 메모지). 여럿이면 평균을 읽는다.
+        # 어디를 읽든 결과는 지금의 메모지에 더한다. 그래서 갈래가 나뉘었다가 다시 합쳐진다.
+        self.wires = {}
         for _ in range(cfg.blocks_start):
             self.grow_block(quiet=False)
 
@@ -270,9 +274,26 @@ class Brain(nn.Module):
     def think(self, ids):
         """낱자 번호 -> 모든 부품을 지나고 난 메모지 (B, T, W)."""
         x = self.embed[ids]
-        for kind, i in self.order:
-            x = self.blocks[i](x) if kind == "기본" else self.extras[i](x)
+        need = {s for srcs in self.wires.values() for s in srcs}
+        seen = {"입력": x} if "입력" in need else {}
+        for entry in self.order:
+            kind, i = entry
+            part = self.blocks[i] if kind == "기본" else self.extras[i]
+            srcs = [seen[s] for s in self.wires.get(entry, ()) if s in seen]
+            if srcs:                                            # 다른 곳을 읽고, 달라진 만큼을 지금의 메모지에 더한다
+                read = srcs[0] if len(srcs) == 1 else torch.stack(srcs).mean(0)
+                x = x + (part(read) - read)
+            else:
+                x = part(x)
+            if entry in need:
+                seen[entry] = x
         return self.norm(x)
+
+    def flow(self):
+        """흐름을 글로 적는다. 예: 블록0 → 블록1 → 블록2(블록0을 읽음)"""
+        name = lambda e: "입력" if e == "입력" else ("블록" if e[0] == "기본" else "부품") + str(e[1])
+        return " → ".join(name(e) + (f"({', '.join(name(s) for s in self.wires[e])}을 읽음)" if e in self.wires else "")
+                          for e in self.order)
 
     def loss_rows(self, ids, n_known, weight=None, feel=False):
         """글 한 줄(행)마다의 예측 오차. 낱자 하나를 맞히는 데 평균 몇 비트가 부족했는지.
@@ -392,9 +413,16 @@ class Brain(nn.Module):
             self.expand_heads()
         return self.blocks[block].attn.grow(step, quiet, far)
 
-    def _place(self, entry, where):
-        """새 부품을 흐름의 맨 앞(입력 쪽)이나 맨 뒤(출력 쪽)에 둔다. 어디에 두어도 켜는 순간 답은 같다."""
-        self.order.insert(0, entry) if where == "앞" else self.order.append(entry)
+    def _place(self, entry, where, at=None, src=None):
+        """새 부품을 흐름의 맨 앞(입력 쪽)이나 맨 뒤(출력 쪽), 또는 at번째 자리에 둔다. src: 읽을 곳들(없으면 바로 앞).
+        어디에 두고 어디를 읽어도 켜는 순간 답은 같다 (새 부품은 0을 더하며 시작한다)."""
+        if at is not None:
+            self.order.insert(max(0, min(len(self.order), int(at))), entry)
+        else:
+            self.order.insert(0, entry) if where == "앞" else self.order.append(entry)
+        src = [tuple(s) if s != "입력" else s for s in (src or [])][:3]
+        if src:
+            self.wires[entry] = src
 
     @torch.no_grad()
     def add_part(self, kind, where="뒤", step=0, **kw):
@@ -428,7 +456,7 @@ class Brain(nn.Module):
             self.grow_head(block, step, far=far)
             return f"블록 {block}에 {'멀리 보는' if far else '가까이 보는'} 머리"
         if what == "블록":
-            i = self.grow_block(step, where=where)
+            i = self.grow_block(step, where=where, at=action.get("at"), src=action.get("src"))
             nodes = int(min(1024, max(self.cfg.nodes_start, action.get("nodes") or 0)))    # 처음부터 넉넉하게 켤 수도 있다
             heads = int(min(8, max(self.cfg.heads_start, action.get("heads") or 0)))
             if nodes > self.cfg.nodes_start:
@@ -457,14 +485,14 @@ class Brain(nn.Module):
                 n += int(b.mlp.alive.sum()) * (2 * W + 1) + int(b.attn.alive.sum()) * 4 * W * D
         return n
 
-    def grow_block(self, step=0, quiet=True, where="뒤"):
+    def grow_block(self, step=0, quiet=True, where="뒤", at=None, src=None):
         """꺼진 블록 하나를 켠다. 안의 머리와 노드는 시작 개수만큼 켠다."""
         if all(b.alive for b in self.blocks):
             self.expand_blocks()
         for i, block in enumerate(self.blocks):
             if not block.alive:
                 block.alive, block.born = True, step
-                self._place(("기본", i), where)
+                self._place(("기본", i), where, at, src)
                 for _ in range(self.cfg.heads_start):
                     block.attn.grow(step, quiet)
                 block.mlp.grow(self.cfg.nodes_start, step, quiet)
@@ -476,6 +504,8 @@ class Brain(nn.Module):
         """블록 하나를 끄고 빈자리로 되돌린다. (흐름에서 빼고, 안의 머리와 노드도 모두 끈다)"""
         b = self.blocks[i]
         self.order = [e for e in self.order if e != ("기본", i)]
+        self.wires.pop(("기본", i), None)                        # 이 블록을 읽던 부품들은 바로 앞을 읽게 된다
+        self.wires = {e: left for e, srcs in self.wires.items() if (left := [s for s in srcs if s != ("기본", i)])}
         b.alive, b.born = False, -1
         b.mlp.w_out.zero_()
         b.attn.o.zero_()

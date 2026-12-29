@@ -243,10 +243,82 @@ check("쓰이지 않는 블록은 지워서 원래대로 돌림", not kept and l
 lf._attach("막힘")
 lf.cfg.settle_gain = -1.0
 check("쓰이는 블록은 남김", lf._settle() and lf.brain.size()["블록"] == size0["블록"] + 1, f"({lf.events[-1]['한 일']})")
-path = os.path.join(home, "settle.pt")
+print("== 얽힌 연결 ==")
+lf.cfg.settle_gain, shapes, seen, wires0 = 0.02, set(), [], dict(lf.brain.wires)
+torch.manual_seed(0)
+for _ in range(40):
+    e_before = lf.brain.loss_rows(probe, len(lf.vocab)).mean().item()
+    lf._attach("막힘")
+    shapes.add(lf.settling["꼴"])
+    seen.append(abs(lf.brain.loss_rows(probe, len(lf.vocab)).mean().item() - e_before))
+    blk = lf.brain.blocks[lf.settling["block"]]
+    blk.mlp.w_out.data[blk.mlp.alive] = torch.randn_like(blk.mlp.w_out[blk.mlp.alive]) * 0.05     # 새 블록이 무언가를 더하게 만든다
+    used = abs(lf.brain.loss_rows(probe, len(lf.vocab)).mean().item() - e_before) > 1e-6
+    lf.settling["연장"] = True
+    lf.cfg.settle_gain = 9.0
+    lf._settle()                                            # 지운다
+    lf.cfg.settle_gain = 0.02
+    if not used:
+        break
+check("블록을 다섯 가지 꼴로 이어 본다 (뒤, 가운데, 갈래, 건너뛰기, 모으기)", len(shapes) == 5, f"({sorted(shapes)})")
+check("어떤 꼴로 이어도 붙이는 순간 답은 바뀌지 않고, 이어진 블록은 실제로 흐름에 더해진다", max(seen) < 1e-4 and used, f"(가장 큰 차이 {max(seen):.6f})")
+check("지운 뒤에는 연결도 남지 않고, 지워진 꼴은 다음에 피한다",
+      lf.brain.wires == wires0 and lf.brain.size()["블록"] == size0["블록"] + 1 and len(lf.rejected) == 3, f"({lf.rejected})")
+lf.rejected = []
+while True:
+    lf._attach("막힘")
+    if lf.brain.wires != wires0:
+        break
+    lf.settling["연장"], lf.cfg.settle_gain = True, 9.0
+    lf._settle()
+    lf.cfg.settle_gain, lf.rejected = 0.02, []
+lf.cfg.settle_gain = 0.02
+lf.settling.pop("연장", None)
+fake = iter([1.00, 1.03, 1.00, 1.03])                      # 빼 보면 0.03 오른다: 남기는 기준(약 0.045)에는 모자라고 그 1/4은 넘는다
+lf.brain.loss_rows = lambda *a, **k: torch.tensor([next(fake)])
+first, n_blocks = lf._settle(), lf.brain.size()["블록"]
+again = lf.settling and lf.settling.get("연장")
+second = lf._settle()
+del lf.brain.loss_rows
+check("쓰이기 시작했지만 모자란 블록은 한 번 더 지켜보고, 그래도 모자라면 지운다",
+      first is None and again and second is False and lf.brain.size()["블록"] == n_blocks - 1 and lf.brain.wires == wires0,
+      f"({lf.events[-2]['한 일']})")
+print("== 이을 꼴을 고르기 ==")
+lf.wire_log, lf.rejected = [], []
+lf.wire_hint = {"shape": "건너뛰어 읽음", "read": ["입력"], "까닭": "시험"}
+shape, wiring, who = lf._wiring("막힘")
+check("경험이 없을 때는 설계 에이전트가 권한 꼴을 따름", (shape, wiring, who) == ("건너뛰어 읽음", {"src": ["입력"]}, "에이전트") and lf.wire_hint is None)
+d = lf._depth()
+entry = lambda s, kept: {"꼴": s, "까닭": "막힘", "깊이": d, "남김": kept, "누가": "에이전트"}
+lf.wire_log = [entry("갈래", True)] * 6 + [entry("갈래", False)] * 2 \
+    + [entry(s, k) for s in lf.SHAPES if s != "갈래" for k in (True, False, False)]
+lf.wire_hint = {"shape": "뒤에 이음", "read": [], "까닭": "시험"}
+picks = [lf._wiring("막힘") for _ in range(200)]
+share = sum(p[0] == "갈래" for p in picks) / 200
+check("경험이 쌓이면 스스로 고르고, 이런 때에 남았던 꼴을 주로 고르되 다른 꼴도 가끔 해 봄",
+      lf.wire_share() == 1.0 and all(p[2] == "스스로" for p in picks) and 0.4 < share < 0.98, f"(갈래를 고른 비율 {share:.2f})")
+n_log = len(lf.wire_log)
 lf._attach("막힘")
+lf.settling["연장"], lf.cfg.settle_gain = True, 9.0
+lf._settle()
+lf.cfg.settle_gain = 0.02
+check("판정이 날 때마다 그 꼴의 결과가 경험으로 남음", len(lf.wire_log) == n_log + 1 and lf.wire_log[-1]["남김"] is False, f"({lf.wire_log[-1]})")
+plan = _clean_plan({"reading": "r", "candidates": [], "wire": {"shape": "여러 곳을 모아 읽음", "blocks": [-1, 1], "why": "w"}})
+check("설계 에이전트의 답에서 이을 꼴을 꺼냄", plan["wire"] == {"shape": "여러 곳을 모아 읽음", "read": ["입력", ("기본", 1)], "까닭": "w"})
+lf.wire_log, lf.rejected = [], []
+while lf.brain.wires == wires0:
+    if lf.settling:
+        lf.settling["연장"], lf.cfg.settle_gain = True, 9.0
+        lf._settle()
+        lf.cfg.settle_gain, lf.rejected = 0.02, []
+    lf._attach("막힘")
+path = os.path.join(home, "settle.pt")
 lf.save(path)
-check("지켜보는 중인 것도 저장되고 되살아남", Life.load(path, lf.device).settling == lf.settling)
+back2 = Life.load(path, lf.device)
+check("지켜보는 중인 것과 얽힌 연결도 저장되고 되살아남",
+      back2.settling == lf.settling and back2.wire_log == lf.wire_log and back2.brain.wires == lf.brain.wires and back2.brain.order == lf.brain.order
+      and abs(back2.brain.loss_rows(probe, len(lf.vocab)).mean().item() - lf.brain.loss_rows(probe, len(lf.vocab)).mean().item()) < 1e-4,
+      f"({lf.brain.flow()})")
 
 print("== 말동무 ==")
 

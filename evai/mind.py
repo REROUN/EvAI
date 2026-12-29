@@ -553,7 +553,7 @@ class Mind:
 
     def _report(self):
         life, brain = self.life, self.life.brain
-        parts = []
+        parts = [{"흐름": brain.flow()}]
         for kind, i in brain.order:
             if kind == "기본":
                 a, m = brain.blocks[i].attn, brain.blocks[i].mlp
@@ -575,6 +575,9 @@ class Mind:
             "성장 기록 (최근)": [{"배운 횟수": e["step"], "까닭": e["why"], "한 일": e.get("한 일", e["what"])}
                            for e in life.events[-8:]],
             "시험 기록 (최근)": life.trials[-6:],
+            "이어 본 꼴의 기록": life.wire_log[-30:],
+            "지금 붙여 두고 지켜보는 블록": life.settling,
+            "스스로 고르는 몫 (0~1)": round(life.wire_share(), 2),
             "발명된 부품 (이전의 발명과 그 결과)": [
                 {"이름": inv["kind"], "생각": inv["idea"], "가중치": inv.get("weights"),
                  "복사본 시험에서의 이득": self._tries(inv["kind"]),
@@ -586,9 +589,12 @@ class Mind:
     def _advised(self, plan):
         with self.lock:
             self.asking = False
-            if plan and plan["candidates"]:
+            if plan and plan.get("wire"):
+                self.life.wire_hint = plan["wire"]              # 다음에 블록을 붙여 둘 때 이을 꼴
+            if plan and (plan["candidates"] or plan.get("wire")):
                 self.life.suggested = plan["candidates"] + self._untried()
-                self._log({"종류": "설계 제안", "읽기": plan["reading"], "후보": plan["candidates"]})
+                self._log({"종류": "설계 제안", "읽기": plan["reading"], "후보": plan["candidates"],
+                           **({"이을 꼴": {**plan["wire"], "read": [str(r) for r in plan["wire"]["read"]]}} if plan.get("wire") else {})})
 
     @torch.no_grad()
     def _babble(self, context, length):
